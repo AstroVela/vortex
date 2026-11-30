@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "bridge.h"
+#include "inc/Core/SPANN/Index.h"
 
 #include <algorithm>
 #include <array>
@@ -490,10 +491,10 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     constexpr uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
     const auto run = [&](void *handle, const std::vector<int32_t> &allowed,
                          std::array<int32_t, 4> expected,
-                         uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes) {
+                         uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes,
+                         float query = 0) {
         std::vector<uint8_t> mask((rows + 7) / 8);
         for (auto row : allowed) mask[row / 8] |= uint8_t(1) << (row % 8);
-        const float query = 0;
         std::array<int32_t, 4> ids {};
         std::array<float, 4> distances {};
         char error[1024] = {};
@@ -504,7 +505,8 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
         for (size_t rank = 0; rank < ids.size() && ids[rank] >= 0; ++rank) {
             const auto id = ids[rank];
             const float value = id < heads ? static_cast<float>(id) : static_cast<float>(id - heads) + 0.25F;
-            require(distances[rank] == value * value, "Incorrect boundary candidate distance");
+            const float delta = value - query;
+            require(distances[rank] == delta * delta, "Incorrect boundary candidate distance");
         }
         const auto stats = vortex_spfresh_test_workspaces(handle);
         require(stats.checked_leaves + stats.direct_head_distances <= limit,
@@ -515,8 +517,13 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
                 "Routing metadata did not meet the posting and owner bounds");
         return stats;
     };
-    const auto with_far_heads = [&](std::vector<int32_t> allowed, uint32_t shortlist) {
-        for (int32_t head = heads - 128; allowed.size() <= shortlist; ++head) allowed.push_back(head);
+    const auto with_far_heads = [&](std::vector<int32_t> allowed, uint32_t row_limit) {
+        std::vector<bool> included(heads);
+        for (auto head : allowed) included[head] = true;
+        for (int32_t head = heads - row_limit; head < heads && allowed.size() <= row_limit; ++head) {
+            if (!included[head]) allowed.push_back(head);
+        }
+        require(allowed.size() > row_limit, "Fixture must exceed the allowed-row budget");
         return allowed;
     };
 
@@ -546,17 +553,34 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
                     exactly.posting_distances == probes && exactly.posting_pages == probes && !exactly.heads,
                 "64 distinct owners did not use the bounded direct route");
         posting_rows.push_back(heads + probes);
-        const auto over = run(handle.get(), posting_rows, top);
-        require(over.direct_heads == -1 && over.checked_leaves == check && over.selected_postings == probes,
-                "65 distinct owners did not use bounded BKT");
-        require(run(handle.get(), {}, {-1, -1, -1, -1}).checked_leaves == 0,
-                "Direct search reported stale BKT checks from the same handle");
+        posting_rows.push_back(probes + 1);
+        const auto ranked = run(handle.get(), posting_rows,
+                                {probes + 1, heads + probes, heads + probes - 1, heads + probes - 2},
+                                check, probes, probes + 1);
+        require(ranked.direct_heads == probes && ranked.checked_leaves == 0 && ranked.selected_postings == probes &&
+                    ranked.direct_head_distances == probes + 1,
+                "Ranked owners did not score each preferred head exactly once");
 
-        const auto at_boundary = run(handle.get(), with_far_heads({check - 1, check}, probes),
+        const auto tied = run(handle.get(), posting_rows, {heads + 33, heads + 32, heads + 34, heads + 31},
+                              check, probes, 33);
+        const auto& selected = static_cast<const SPTAG::SPANN::ExtraWorkSpace*>(tied.postings)->m_postingIDs;
+        require(selected.size() == probes && selected.back() == 1,
+                "The ranked owner cutoff did not break an equal-distance tie by head ordinal");
+
+        std::vector<int32_t> allowed_at_limit;
+        for (int32_t head = check; head < heads; ++head) allowed_at_limit.push_back(head);
+        const auto at_row_limit = run(handle.get(), allowed_at_limit, {check, check + 1, check + 2, check + 3});
+        require(at_row_limit.direct_heads == probes && at_row_limit.checked_leaves == 0 &&
+                    at_row_limit.direct_head_distances == check,
+                "An exact allowed-row budget did not admit all preferred head scores");
+
+        const auto at_boundary = run(handle.get(), with_far_heads({check - 1, check}, check),
                                      {check - 1, -1, -1, -1});
         require(at_boundary.direct_heads == -1 && at_boundary.checked_leaves == check &&
                     at_boundary.selected_postings == 1,
                 "BKT lost the last admitted tree leaf");
+        require(run(handle.get(), {}, {-1, -1, -1, -1}).checked_leaves == 0,
+                "Direct search reported stale BKT checks from the same handle");
         const auto small = run(handle.get(), with_far_heads({3, 4}, 4), {3, -1, -1, -1}, 4, 4);
         require(small.direct_heads == -1 && small.checked_leaves == 4 && small.selected_postings == 1,
                 "BKT exceeded the shortened initial tree budget");
@@ -570,7 +594,7 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     fixture.graph(true);
     {
         auto handle = fixture.open();
-        const auto queued = run(handle.get(), with_far_heads({check - 3, check - 2, heads - 3, heads - 2, heads - 1}, probes),
+        const auto queued = run(handle.get(), with_far_heads({check - 3, check - 2, heads - 3, heads - 2, heads - 1}, check),
                                 {check - 3, heads - 3, heads - 2, -1});
         require(queued.direct_heads == -1 && queued.checked_leaves == check && queued.selected_postings == 0,
                 "BKT did not finish only the admitted graph neighbors at the cap");

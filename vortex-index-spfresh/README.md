@@ -214,11 +214,13 @@ pages and breaks ties by head ordinal. The table uses one 32-bit ordinal per
 row and lives with the opened generation.
 
 For an allow bitmap, the planner can resolve up to `max_check` allowed rows
-and select up to `internal_results` distinct owners. When those limits cover
-the entire bitmap, the search takes the selected heads and postings directly
-into the existing deduplication and top-k logic. It scores a selected head's
-row only when the same bitmap admits it. Searches whose owner selection
-exceeds either limit use bounded filter-aware BKT. Unfiltered searches use BKT.
+and collect their distinct preferred owners. When they fit within
+`internal_results`, it reads their postings directly. For a larger owner set,
+it scores each owner once, orders by squared distance and head ordinal, and
+reads nonempty postings from the first `internal_results` heads. An admitted
+head row reuses the score from ranking. The same visibility, page and
+top-k rules apply to both routes. A bitmap with more than `max_check` allowed
+rows uses bounded filter-aware BKT. Unfiltered searches use BKT.
 
 The provider limits
 materialized bytes, mapping rows, batch vectors and posting-buffer allocation
