@@ -408,6 +408,7 @@ struct RoutingFixture {
     static constexpr int32_t rows = heads + probes + 2;
     static constexpr int32_t pages = 12;
     static constexpr int32_t boundary_member = rows - 1;
+    static constexpr int32_t near_replica = probes + 2;
     static constexpr int32_t header_pages = (16 + heads * 12 + 4095) / 4096;
     std::filesystem::path path;
 
@@ -444,16 +445,19 @@ struct RoutingFixture {
         }
     }
 
-    void postings(bool alias_payload) const {
+    void postings(bool alias_payload, bool extra_replica = false) const {
         auto out = fixture_file(path / "postings.bin");
+        constexpr uint16_t extra_offset = (rows - heads) * 8;
         for (int32_t value : {heads, rows, 1, header_pages}) write_value(out, value);
         for (int32_t head = 0; head < heads; ++head) {
-            // 65 near postings and two copies of the last non-head row.
+            const bool replica = extra_replica && head == near_replica;
+            const bool covers_head_one = extra_replica && head == 2;
             const int32_t slot = head >= 1 && head <= probes + 1 ? head - 1
-                : (head == check - 1 || head == check ? probes + 1 : -1);
-            const int32_t count = alias_payload ? 2 : (slot >= 0 ? 1 : 0);
-            const bool crosses_page = !alias_payload && head == check - 1;
-            const uint16_t offset = crosses_page ? 4092 : (alias_payload || slot < 0 ? 0 : slot * 8);
+                : (head == check - 1 || head == check || replica ? probes + 1 : -1);
+            const int32_t count = alias_payload || covers_head_one ? 2 : (slot >= 0 ? 1 : 0);
+            const bool crosses_page = !alias_payload && (head == check - 1 || replica);
+            const uint16_t offset = crosses_page ? 4092 : covers_head_one ? extra_offset
+                : (alias_payload || slot < 0 ? 0 : slot * 8);
             write_value(out, int32_t(0));
             write_value(out, offset);
             write_value(out, count);
@@ -464,6 +468,12 @@ struct RoutingFixture {
         for (int32_t slot = 0; slot < rows - heads; ++slot) {
             write_value(out, heads + slot);
             write_value(out, static_cast<float>(slot) + 0.25F);
+        }
+        if (extra_replica) {
+            write_value(out, heads + 1);
+            write_value(out, 1.25F);
+            write_value(out, int32_t(1));
+            write_value(out, 1.0F);
         }
         out.seekp(header_pages * 4096 + 4092);
         write_value(out, boundary_member);
@@ -488,7 +498,7 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     constexpr auto pages = RoutingFixture::pages;
     constexpr auto probes = RoutingFixture::probes;
     // The boundary member is replicated in two lists, so it contributes two slots.
-    constexpr uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
+    uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
     const auto run = [&](void *handle, const std::vector<int32_t> &allowed,
                          std::array<int32_t, 4> expected,
                          uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes,
@@ -513,7 +523,8 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
                 "Filtered search exceeded the head-check budget");
         require(stats.selected_postings <= shortlist && stats.posting_buffer_bytes == pages * 4096,
                 "Filtered routing changed the posting or page budget");
-        require(stats.posting_member_bytes == member_bytes && stats.posting_owner_bytes == rows * sizeof(int32_t),
+        const auto owner_bytes = (rows + 1) * sizeof(size_t) + heads * sizeof(int32_t) + member_bytes;
+        require(stats.posting_member_bytes == member_bytes && stats.posting_owner_bytes == owner_bytes,
                 "Routing metadata did not meet the posting and owner bounds");
         return stats;
     };
@@ -598,6 +609,36 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
                                 {check - 3, heads - 3, heads - 2, -1});
         require(queued.direct_heads == -1 && queued.checked_leaves == check && queued.selected_postings == 0,
                 "BKT did not finish only the admitted graph neighbors at the cap");
+    }
+
+    // Head 2 already covers row 1. Reuse that redundant slot for the nearer
+    // replica of the boundary row, whose preferred posting is far away.
+    fixture.postings(false, true);
+    member_bytes += 2 * sizeof(int32_t);
+    {
+        auto handle = fixture.open();
+        constexpr auto member = RoutingFixture::boundary_member;
+        constexpr float query = float(probes + 1) + 0.25F;
+        std::vector<int32_t> allowed = {member};
+        for (int32_t head = 1; head <= probes; ++head) allowed.push_back(head);
+        const auto replica = run(handle.get(), allowed, {member, probes, probes - 1, probes - 2}, check, probes, query);
+        const auto& selected = static_cast<const SPTAG::SPANN::ExtraWorkSpace*>(replica.postings)->m_postingIDs;
+        require(replica.direct_head_distances == probes + 3 && replica.checked_leaves == 0 &&
+                    selected.size() == probes && selected.back() == RoutingFixture::near_replica &&
+                    std::find(selected.begin(), selected.end(), 1) == selected.end(),
+                "Ranked routing did not consider the closer replica");
+
+        for (int32_t head = probes + 1; head < check - 1; ++head) allowed.push_back(head);
+        const std::array<int32_t, 4> exact = {member, probes + 1, probes + 2, probes};
+        const auto full = run(handle.get(), allowed, exact, check, probes, query);
+        require(allowed.size() == check - 1 && full.direct_head_distances == check && full.checked_leaves == 0,
+                "Exactly MaxCheck distinct matching heads did not use ranked routing");
+
+        allowed.push_back(heads - 1);
+        const auto overflow = run(handle.get(), allowed, exact, check, probes, query);
+        require(allowed.size() == check && overflow.direct_heads == -1 && overflow.direct_head_distances == 0 &&
+                    overflow.checked_leaves > 0,
+                "An excess matching head did not select the bounded BKT route before scoring");
     }
 
     fixture.postings(true);
