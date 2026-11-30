@@ -387,6 +387,156 @@ void test_masked_posting_radius(const Fixture &fixture) {
     fixture.search(handle.get(), 7);
 }
 
+template <typename Value>
+void write_value(std::ofstream &out, Value value) {
+    out.write(reinterpret_cast<const char *>(&value), sizeof(value));
+}
+
+std::ofstream fixture_file(const std::filesystem::path &path) {
+    std::ofstream out(path, std::ios::binary);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    return out;
+}
+
+struct RoutingFixture {
+    static constexpr int32_t heads = 8192;
+    static constexpr int32_t probes = 64;
+    static constexpr int32_t check = 4096;
+    static constexpr int32_t rows = heads + probes + 2;
+    static constexpr int32_t pages = 12;
+    static constexpr int32_t boundary_member = rows - 1;
+    static constexpr int32_t header_pages = (16 + heads * 12 + 4095) / 4096;
+    std::filesystem::path path;
+
+    explicit RoutingFixture(const std::filesystem::path &path_) : path(path_) {
+        require(std::filesystem::create_directory(path), "Cannot create routing fixture");
+        auto vectors = fixture_file(path / "vectors.bin");
+        auto ids = fixture_file(path / "head_ids.bin");
+        auto deletes = fixture_file(path / "deletes.bin");
+        auto tree = fixture_file(path / "tree.bin");
+        for (int32_t value : {heads, 1}) write_value(vectors, value);
+        for (int32_t value : {0, heads, 1}) write_value(deletes, value);
+        // A single root with leaves ordered by their distance to query zero.
+        for (int32_t value : {1, 0, heads + 2, heads, 1, heads + 1}) write_value(tree, value);
+        for (int32_t head = 0; head < heads; ++head) {
+            write_value(vectors, static_cast<float>(head));
+            write_value(ids, static_cast<uint64_t>(head));
+            write_value(deletes, int8_t(-1));
+            for (int32_t value : {head, -1, -1}) write_value(tree, value);
+        }
+        for (int32_t value : {-1, -1, -1}) write_value(tree, value);
+        graph(false);
+        postings(false);
+    }
+
+    void graph(bool expand_at_boundary) const {
+        auto out = fixture_file(path / "graph.bin");
+        write_value(out, heads);
+        write_value(out, int32_t(4));
+        for (int32_t head = 0; head < heads; ++head) {
+            const auto neighbors = expand_at_boundary && head == check - 3
+                ? std::array<int32_t, 4>{heads - 3, heads - 2, heads - 1, -1}
+                : std::array<int32_t, 4>{-1, -1, -1, -1};
+            for (auto node : neighbors) write_value(out, node);
+        }
+    }
+
+    void postings(bool alias_payload) const {
+        auto out = fixture_file(path / "postings.bin");
+        for (int32_t value : {heads, rows, 1, header_pages}) write_value(out, value);
+        for (int32_t head = 0; head < heads; ++head) {
+            // 65 populated near postings and two copies of the last non-head row.
+            const int32_t slot = head >= 1 && head <= probes + 1 ? head - 1
+                : (head == check - 1 || head == check ? probes + 1 : -1);
+            const int32_t count = alias_payload ? 2 : (slot >= 0 ? 1 : 0);
+            write_value(out, int32_t(0));
+            write_value(out, static_cast<uint16_t>(alias_payload || slot < 0 ? 0 : slot * 8));
+            write_value(out, count);
+            write_value(out, static_cast<uint16_t>(count > 0));
+        }
+        out.seekp(header_pages * 4096);
+        for (int32_t slot = 0; slot < rows - heads; ++slot) {
+            write_value(out, heads + slot);
+            write_value(out, static_cast<float>(slot) + 0.25F);
+        }
+        out.seekp((header_pages + 1) * 4096 - 1);
+        write_value(out, uint8_t(0));
+    }
+
+    NativeHandle open() const {
+        char error[1024] = {};
+        void *handle = nullptr;
+        require(vortex_spfresh_open(path.c_str(), 1, rows, pages, &handle, error) == 0, error);
+        return NativeHandle(handle);
+    }
+};
+
+void test_filtered_routing_budget(const std::filesystem::path &path) {
+    const RoutingFixture fixture(path);
+    constexpr auto heads = RoutingFixture::heads;
+    constexpr auto check = RoutingFixture::check;
+    constexpr auto rows = RoutingFixture::rows;
+    constexpr auto pages = RoutingFixture::pages;
+    constexpr auto probes = RoutingFixture::probes;
+    // The boundary member is replicated in two lists, so it contributes two slots.
+    constexpr uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
+    const auto run = [&](void *handle, const std::vector<int32_t> &allowed,
+                         std::array<int32_t, 4> expected, uint32_t expected_postings,
+                         uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes) {
+        std::vector<uint8_t> mask((rows + 7) / 8);
+        for (auto row : allowed) mask[row / 8] |= uint8_t(1) << (row % 8);
+        const float query = 0;
+        std::array<int32_t, 4> ids {};
+        std::array<float, 4> distances {};
+        char error[1024] = {};
+        require(vortex_spfresh_search_filtered(handle, &query, 1, 1, ids.size(), limit, shortlist,
+                                               pages, mask.data(), mask.size(), ids.data(), distances.data(), error) == 0,
+                error);
+        require(ids == expected, "Sparse filter changed the budget boundary's ranked hits");
+        for (size_t rank = 0; rank < ids.size() && ids[rank] >= 0; ++rank) {
+            const auto id = ids[rank];
+            const float value = id < heads ? static_cast<float>(id) : static_cast<float>(id - heads) + 0.25F;
+            require(distances[rank] == value * value, "Incorrect boundary candidate distance");
+        }
+        const auto stats = vortex_spfresh_test_workspaces(handle);
+        require(stats.checked_leaves == limit, "Filtered BKT did not honor the checked-leaf limit");
+        require(stats.selected_postings == expected_postings && stats.posting_buffer_bytes == pages * 4096,
+                "Filtered routing changed the posting or page budget");
+        require(stats.posting_member_bytes == member_bytes, "Routing did not retain one ID per posting record");
+    };
+
+    {
+        auto handle = fixture.open();
+        require(vortex_spfresh_test_workspaces(handle.get()).posting_member_bytes == member_bytes,
+                "Routing membership must be prepared before querying");
+        run(handle.get(), {}, {-1, -1, -1, -1}, 0);
+        run(handle.get(), {check - 1, check}, {check - 1, -1, -1, -1}, 1);
+        run(handle.get(), {RoutingFixture::boundary_member}, {RoutingFixture::boundary_member, -1, -1, -1}, 1);
+        run(handle.get(), {3, 4}, {3, -1, -1, -1}, 1, 4, 4);
+
+        std::vector<int32_t> posting_rows;
+        for (int32_t id = heads; id < RoutingFixture::boundary_member; ++id) posting_rows.push_back(id);
+        run(handle.get(), posting_rows, {heads, heads + 1, heads + 2, heads + 3}, probes);
+    }
+
+    // Two graph neighbors spend the last two checks. A third neighbor and the
+    // next tree leaf would exceed the same budget. Keep the two queued hits.
+    fixture.graph(true);
+    {
+        auto handle = fixture.open();
+        run(handle.get(), {check - 3, check - 2, heads - 3, heads - 2, heads - 1},
+            {check - 3, heads - 3, heads - 2, -1}, 0);
+    }
+
+    fixture.postings(true);
+    char error[1024] = {};
+    void *output = nullptr;
+    const int status = vortex_spfresh_open(fixture.path.c_str(), 1, rows, pages, &output, error);
+    const NativeHandle handle(output);
+    require(status != 0 && !handle && std::string(error).find("posting file bound") != std::string::npos,
+            "Aliased posting ranges enlarged the member table past the file-derived bound");
+}
+
 void test_large_initialization_score(const std::filesystem::path &path) {
     constexpr uint32_t rows = 128;
     constexpr uint32_t dimension = rows;
@@ -478,6 +628,7 @@ int main() {
         test_filtered_search(first);
         test_unfiltered_posting_radius(masked);
         test_masked_posting_radius(masked);
+        test_filtered_routing_budget(scratch.path / "routing-budget");
         test_large_initialization_score(scratch.path / "large-initialization-score");
         test_thread_migration_and_destruction(first);
         test_concurrent_handles(first, second);
@@ -485,7 +636,7 @@ int main() {
         const auto final = vortex_spfresh_test_workspaces(nullptr);
         require(final.thread_detached && final.live_posting_workspaces == 0,
                 "Tests leaked thread-local or handle-owned workspaces");
-        std::cout << "10 workspace, filter and head checks passed\n";
+        std::cout << "11 workspace, filter and head checks passed\n";
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

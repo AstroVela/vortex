@@ -1,3 +1,29 @@
+diff --git a/AnnService/inc/Core/BKT/Index.h b/AnnService/inc/Core/BKT/Index.h
+index 6e1d7f8..59c1283 100644
+--- a/AnnService/inc/Core/BKT/Index.h
++++ b/AnnService/inc/Core/BKT/Index.h
+@@ -154,6 +154,9 @@ namespace SPTAG
+ 
+             ErrorCode BuildIndex(const void* p_data, SizeType p_vectorNum, DimensionType p_dimension, bool p_normalized = false, bool p_shareOwnership = false);
+             ErrorCode SearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const;
++#ifdef SPTAG_STATIC_ONLY
++            ErrorCode SearchWithHeadFilter(COMMON::QueryResultSet<T>& query, const std::function<bool(SizeType)>& eligible) const;
++#endif
+             ErrorCode RefineSearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const;
+             ErrorCode SearchTree(QueryResult &p_query) const;
+             ErrorCode AddIndex(const void* p_data, SizeType p_vectorNum, DimensionType p_dimension, std::shared_ptr<MetadataSet> p_metadataSet, bool p_withMetaIndex = false, bool p_normalized = false);
+@@ -173,8 +176,9 @@ namespace SPTAG
+         private:
+             void SearchIndex(COMMON::QueryResultSet<T> &p_query, COMMON::WorkSpace &p_space, bool p_searchDeleted, bool p_searchDuplicated, std::function<bool(const ByteArray&)> filterFunc = nullptr) const;
+ 
+-            template <bool(*notDeleted)(const COMMON::Labelset&, SizeType), bool(*isDup)(COMMON::QueryResultSet<T>&, SizeType, float), bool(*checkFilter)(const std::shared_ptr<MetadataSet>&, SizeType, std::function<bool(const ByteArray&)>)>
+-            void Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(const ByteArray&)> filterFunc) const;
++            template <bool(*notDeleted)(const COMMON::Labelset&, SizeType),
++                      bool(*isDup)(COMMON::QueryResultSet<T>&, SizeType, float), bool bounded, typename HeadFilter>
++            void Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, const HeadFilter& eligible) const;
+         };
+     } // namespace BKT
+ } // namespace SPTAG
 diff --git a/AnnService/inc/Core/Common/BKTree.h b/AnnService/inc/Core/Common/BKTree.h
 index 5a91ebc..8616dd9 100644
 --- a/AnnService/inc/Core/Common/BKTree.h
@@ -83,7 +109,7 @@ index 915205a..0f02ef0 100644
 \ No newline at end of file
 +#endif // _SPTAG_COMMON_DATASET_H_
 diff --git a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
-index 345107a..390b9e6 100644
+index 345107a..1687d04 100644
 --- a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 @@ -83,6 +83,39 @@ namespace SPTAG
@@ -193,6 +219,101 @@ index 345107a..390b9e6 100644
                      }
                      postingListSize[i] = postingSizeLimit;
                  }
+@@ -748,6 +810,71 @@ namespace SPTAG
+                 return m_listInfos[postingID].listEleCount != 0;
+             }
+ 
++#ifdef SPTAG_STATIC_ONLY
++            size_t LoadPostingMembers(SizeType heads, uint32_t rows, uint32_t postingPages, uint64_t postingBytes)
++            {
++                if (!m_oneContext || m_listInfos.size() != static_cast<size_t>(heads) || m_vectorInfoSize <= 0 ||
++                    m_enableDataCompression || m_enableDeltaEncoding || m_enablePostingListRearrange) {
++                    throw std::runtime_error("Invalid static SPFresh routing layout");
++                }
++
++                const uint64_t stride = m_vectorInfoSize;
++                // Count logical entries before allocating, even when multiple lists alias the same file range.
++                const uint64_t limit = (std::min)(postingBytes / stride, static_cast<uint64_t>(UINT32_MAX));
++                uint64_t count = 0;
++                size_t maxPayload = 0;
++                for (auto& list : m_listInfos) {
++                    if (list.listEleCount < 0 || static_cast<uint64_t>(list.listEleCount) > limit - count) {
++                        throw std::runtime_error("SPFresh posting member table exceeds the posting file bound");
++                    }
++                    list.memberOffset = static_cast<uint32_t>(count);
++                    count += list.listEleCount;
++                    if (list.listEleCount == 0) continue;
++                    const uint64_t pageBytes = static_cast<uint64_t>(list.listPageCount) << PageSizeEx;
++                    const uint64_t payload = static_cast<uint64_t>(list.listEleCount) * stride;
++                    if (list.listPageCount > postingPages ||
++                        list.pageOffset > pageBytes || payload > pageBytes - list.pageOffset ||
++                        list.listOffset > postingBytes || pageBytes > postingBytes - list.listOffset) {
++                        throw std::runtime_error("Invalid SPFresh posting member extent");
++                    }
++                    maxPayload = (std::max)(maxPayload, static_cast<size_t>(payload));
++                }
++
++                m_postingMembers.resize(static_cast<size_t>(count));
++                std::vector<char> payload(maxPayload);
++                for (const auto& list : m_listInfos) {
++                    if (list.listEleCount == 0) continue;
++                    const uint64_t bytes = static_cast<uint64_t>(list.listEleCount) * stride;
++                    if (m_indexFiles[0]->ReadBinary(bytes, payload.data(), list.listOffset + list.pageOffset) != bytes) {
++                        throw std::runtime_error("Short read of SPFresh posting members");
++                    }
++                    for (int i = 0; i < list.listEleCount; ++i) {
++                        SizeType id;
++                        std::memcpy(&id, payload.data() + i * stride, sizeof(id));
++                        if (id < 0 || static_cast<uint32_t>(id) >= rows) {
++                            throw std::runtime_error("SPFresh posting member ID is outside the row space");
++                        }
++                        m_postingMembers[list.memberOffset + i] = id;
++                    }
++                }
++                m_postingMembersReady = true;
++                return m_postingMembers.capacity() * sizeof(SizeType);
++            }
++
++            bool HasPostingMembers() const { return m_postingMembersReady; }
++
++            template <typename RowFilter>
++            bool PostingMatches(SizeType head, const RowFilter& allows) const
++            {
++                const auto& list = m_listInfos[head];
++                const uint32_t end = list.memberOffset + list.listEleCount;
++                for (uint32_t i = list.memberOffset; i < end; ++i) {
++                    if (allows(m_postingMembers[i])) return true;
++                }
++                return false;
++            }
++#endif
++
+         private:
+             struct ListInfo
+             {
+@@ -760,6 +887,10 @@ namespace SPTAG
+                 std::uint64_t listOffset = 0;
+ 
+                 std::uint16_t pageOffset = 0;
++#ifdef SPTAG_STATIC_ONLY
++                // Reuse the trailing alignment padding of the existing posting directory entry.
++                uint32_t memberOffset = 0;
++#endif
+             };
+ 
+             int LoadingHeadInfo(const std::string& p_file, int p_postingPageLimit, std::vector<ListInfo>& m_listInfos)
+@@ -1315,6 +1446,11 @@ namespace SPTAG
+             std::string m_extraFullGraphFile;
+ 
+             std::vector<ListInfo> m_listInfos;
++#ifdef SPTAG_STATIC_ONLY
++            static_assert(sizeof(ListInfo) == 32);
++            std::vector<SizeType> m_postingMembers;
++            bool m_postingMembersReady = false;
++#endif
+             bool m_oneContext;
+ 
+             std::vector<std::shared_ptr<Helper::DiskIO>> m_indexFiles;
 diff --git a/AnnService/inc/Core/SPANN/IExtraSearcher.h b/AnnService/inc/Core/SPANN/IExtraSearcher.h
 index 2f056ec..03f36db 100644
 --- a/AnnService/inc/Core/SPANN/IExtraSearcher.h
@@ -218,14 +339,15 @@ index 2f056ec..03f36db 100644
  
              Helper::RequestQueue m_processIocp;
 diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
-index 2f0ca35..0ad3455 100644
+index 2f0ca35..ebee947 100644
 --- a/AnnService/inc/Core/SPANN/Index.h
 +++ b/AnnService/inc/Core/SPANN/Index.h
-@@ -125,6 +125,9 @@ namespace SPTAG
+@@ -125,6 +125,10 @@ namespace SPTAG
              ErrorCode BuildIndex(const void* p_data, SizeType p_vectorNum, DimensionType p_dimension, bool p_normalized = false, bool p_shareOwnership = false);
              ErrorCode BuildIndex(bool p_normalized = false);
              ErrorCode SearchIndex(QueryResult &p_query, bool p_searchDeleted = false) const;
 +#ifdef SPTAG_STATIC_ONLY
++            size_t LoadPostingMembers(uint32_t rows, uint64_t postingBytes);
 +            ErrorCode SearchIndexFiltered(QueryResult &p_query, const uint8_t* allowed, uint32_t rows) const;
 +#endif
              ErrorCode SearchDiskIndex(QueryResult& p_query, SearchStats* p_stats = nullptr) const;
@@ -332,6 +454,163 @@ index fed9139..97bee84 100644
                  for (auto&& t : m_threads) t.join();
                  m_threads.clear();
              }
+diff --git a/AnnService/src/Core/BKT/BKTIndex.cpp b/AnnService/src/Core/BKT/BKTIndex.cpp
+index cb5bd1b..a1463dd 100644
+--- a/AnnService/src/Core/BKT/BKTIndex.cpp
++++ b/AnnService/src/Core/BKT/BKTIndex.cpp
+@@ -241,14 +241,15 @@ namespace SPTAG
+ 
+ 
+         template<typename T>
+-        template <bool(*notDeleted)(const COMMON::Labelset&, SizeType), 
+-            bool(*isDup)(COMMON::QueryResultSet<T>&, SizeType, float), 
+-            bool(*checkFilter)(const std::shared_ptr<MetadataSet>&, SizeType, std::function<bool(const ByteArray&)>)>
+-        void Index<T>::Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, std::function<bool(const ByteArray&)> filterFunc) const
++        template <bool(*notDeleted)(const COMMON::Labelset&, SizeType),
++                  bool(*isDup)(COMMON::QueryResultSet<T>&, SizeType, float), bool bounded, typename HeadFilter>
++        void Index<T>::Search(COMMON::QueryResultSet<T>& p_query, COMMON::WorkSpace& p_space, const HeadFilter& eligible) const
+         {
+             std::shared_lock<std::shared_timed_mutex> lock(*(m_pTrees.m_lock));
++            const int maxCheck = p_space.m_iMaxCheck;
++            const int initial = bounded ? (std::min)(m_iNumberOfInitialDynamicPivots, maxCheck) : m_iNumberOfInitialDynamicPivots;
+             m_pTrees.InitSearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space);
+-            m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, m_iNumberOfInitialDynamicPivots);
++            m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, initial);
+             const DimensionType checkPos = m_pGraph.m_iNeighborhoodSize - 1;
+ 
+             while (!p_space.m_NGQueue.empty()) {
+@@ -273,7 +274,7 @@ namespace SPTAG
+                         {
+                             if (notDeleted(m_deletedID, tmpNode))
+                             {
+-                                if (checkFilter(m_pMetadata, tmpNode, filterFunc))
++                                if (eligible(tmpNode))
+                                 {
+                                     if (isDup(p_query, tmpNode, gnode.distance)) 
+                                         break;
+@@ -286,7 +287,7 @@ namespace SPTAG
+ 
+                         if (notDeleted(m_deletedID, tmpNode))
+                         {
+-                            if (checkFilter(m_pMetadata, tmpNode, filterFunc))
++                            if (eligible(tmpNode))
+                             {
+                                 p_query.AddPoint(tmpNode, gnode.distance);
+                             }
+@@ -297,15 +298,17 @@ namespace SPTAG
+                 {
+                     if (notDeleted(m_deletedID, tmpNode))
+                     {
+-                        if (gnode.distance > p_space.m_Results.worst() || p_space.m_iNumberOfCheckedLeaves > p_space.m_iMaxCheck) 
++                        if (gnode.distance > p_space.m_Results.worst() ||
++                            (!bounded && p_space.m_iNumberOfCheckedLeaves > maxCheck))
+                         {
+-                                p_query.SortResult();
+-                                return;
++                            break;
+                         }
+                     }
+                 }
+-                for (DimensionType i = 0; i <= checkPos; i++) 
++                // Once the budget is spent, finish candidates already in the queue.
++                for (DimensionType i = 0; i <= checkPos; i++)
+                 {
++                    if (bounded && p_space.m_iNumberOfCheckedLeaves >= maxCheck) break;
+                     SizeType nn_index = node[i];
+                     if (nn_index < 0) 
+                         break;
+@@ -318,9 +321,12 @@ namespace SPTAG
+                         p_space.m_NGQueue.insert(NodeDistPair(nn_index, distance2leaf));
+                     }
+                 }
+-                if (p_space.m_NGQueue.Top().distance > p_space.m_SPTQueue.Top().distance)
++                if ((!bounded || p_space.m_iNumberOfCheckedLeaves < maxCheck) &&
++                    p_space.m_NGQueue.Top().distance > p_space.m_SPTQueue.Top().distance)
+                 {
+-                    m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space, m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves);
++                    const int next = m_iNumberOfOtherDynamicPivots + p_space.m_iNumberOfCheckedLeaves;
++                    m_pTrees.SearchTrees(m_pSamples, m_fComputeDistance, p_query, p_space,
++                                        bounded ? (std::min)(next, maxCheck) : next);
+                 }
+             }
+             p_query.SortResult();
+@@ -352,12 +358,6 @@ namespace SPTAG
+                 return false;
+             }
+ 
+-            bool CheckFilter(const std::shared_ptr<MetadataSet>& metadata, SizeType node, std::function<bool(const ByteArray&)> filterFunc)
+-            {
+-                return filterFunc(metadata->GetMetadata(node));
+-            }
+-
+-
+         };
+ 
+         template <typename T>
+@@ -374,31 +374,33 @@ namespace SPTAG
+             flags += p_searchDuplicated << 1;
+             flags += (filterFunc == nullptr);
+ 
++            const auto byMetadata = [&](SizeType node) { return filterFunc(m_pMetadata->GetMetadata(node)); };
++            const auto allHeads = [](SizeType) { return true; };
+             switch (flags)
+             {
+             case 0b000:
+-                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::NeverDup, StaticDispatch::CheckFilter>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::NeverDup, false>(p_query, p_space, byMetadata);
+                 break;
+             case 0b001:
+-                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::NeverDup, StaticDispatch::AlwaysTrue>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::NeverDup, false>(p_query, p_space, allHeads);
+                 break;
+             case 0b010:
+-                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::CheckDup, StaticDispatch::CheckFilter>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::CheckDup, false>(p_query, p_space, byMetadata);
+                 break;
+             case 0b011:
+-                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::CheckDup, StaticDispatch::AlwaysTrue>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::CheckDup, false>(p_query, p_space, allHeads);
+                 break;
+             case 0b100:
+-                Search<StaticDispatch::AlwaysTrue, StaticDispatch::NeverDup, StaticDispatch::CheckFilter>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::AlwaysTrue, StaticDispatch::NeverDup, false>(p_query, p_space, byMetadata);
+                 break;
+             case 0b101:
+-                Search<StaticDispatch::AlwaysTrue, StaticDispatch::NeverDup, StaticDispatch::AlwaysTrue>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::AlwaysTrue, StaticDispatch::NeverDup, false>(p_query, p_space, allHeads);
+                 break;
+             case 0b110:
+-                Search<StaticDispatch::AlwaysTrue, StaticDispatch::CheckDup, StaticDispatch::CheckFilter>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::AlwaysTrue, StaticDispatch::CheckDup, false>(p_query, p_space, byMetadata);
+                 break;
+             case 0b111:
+-                Search<StaticDispatch::AlwaysTrue, StaticDispatch::CheckDup, StaticDispatch::AlwaysTrue>(p_query, p_space, filterFunc);
++                Search<StaticDispatch::AlwaysTrue, StaticDispatch::CheckDup, false>(p_query, p_space, allHeads);
+                 break;
+             default:
+                 std::ostringstream oss;
+@@ -430,6 +432,21 @@ namespace SPTAG
+             return ErrorCode::Success;
+         }
+ 
++#ifdef SPTAG_STATIC_ONLY
++        template<typename T>
++        ErrorCode Index<T>::SearchWithHeadFilter(COMMON::QueryResultSet<T>& query, const std::function<bool(SizeType)>& eligible) const
++        {
++            if (!m_bReady) return ErrorCode::EmptyIndex;
++            if (m_workspace.get() == nullptr) {
++                m_workspace.reset(new COMMON::WorkSpace());
++                m_workspace->Initialize(max(m_iMaxCheck, m_pGraph.m_iMaxCheckForRefineGraph), m_iHashTableExp);
++            }
++            m_workspace->Reset(m_iMaxCheck, query.GetResultNum());
++            Search<StaticDispatch::CheckIfNotDeleted, StaticDispatch::CheckDup, true>(query, *m_workspace, eligible);
++            return ErrorCode::Success;
++        }
++#endif
++
+         template<typename T>
+         ErrorCode Index<T>::RefineSearchIndex(QueryResult &p_query, bool p_searchDeleted) const
+         {
 diff --git a/AnnService/src/Core/Common/DistanceUtils.cpp b/AnnService/src/Core/Common/DistanceUtils.cpp
 index 5c86cad..c8af316 100644
 --- a/AnnService/src/Core/Common/DistanceUtils.cpp
@@ -591,11 +870,16 @@ index e1ef2cf..ee338eb 100644
                  LOG(Helper::LogLevel::LL_Info, "Using AVX512 InstructionSet!\n");
              else if (HW_AVX2)
 diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-index 76f835a..cb22593 100644
+index 76f835a..425d0f6 100644
 --- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
 +++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-@@ -4,7 +4,9 @@
+@@ -2,9 +2,14 @@
+ // Licensed under the MIT License.
+ 
  #include "inc/Core/SPANN/Index.h"
++#ifdef SPTAG_STATIC_ONLY
++#include "inc/Core/BKT/Index.h"
++#endif
  #include "inc/Helper/VectorSetReaders/MemoryReader.h"
  #include "inc/Core/SPANN/ExtraStaticSearcher.h"
 +#ifndef SPTAG_STATIC_ONLY
@@ -604,7 +888,7 @@ index 76f835a..cb22593 100644
  #include <shared_mutex>
  #include <chrono>
  #include <random>
-@@ -22,7 +24,11 @@ namespace SPTAG
+@@ -22,7 +27,11 @@ namespace SPTAG
          template <typename T>
          thread_local std::shared_ptr<ExtraWorkSpace> Index<T>::m_workspace;
  
@@ -616,7 +900,7 @@ index 76f835a..cb22593 100644
  
          template <typename T>
          bool Index<T>::CheckHeadIndexType() {
-@@ -98,6 +104,7 @@ namespace SPTAG
+@@ -98,6 +107,7 @@ namespace SPTAG
              }
              else
              {
@@ -624,7 +908,7 @@ index 76f835a..cb22593 100644
                  if (m_options.m_useKV) {
                      if (m_options.m_inPlace) {
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, INT_MAX, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
-@@ -106,7 +113,9 @@ namespace SPTAG
+@@ -106,7 +116,9 @@ namespace SPTAG
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit * PageSize / (sizeof(T) * m_options.m_dim + sizeof(int) + sizeof(uint8_t)), m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
                      }
                  }
@@ -635,7 +919,7 @@ index 76f835a..cb22593 100644
                      m_extraSearcher.reset(new ExtraStaticSearcher<T>());
                  }
              }
-@@ -139,6 +148,7 @@ namespace SPTAG
+@@ -139,6 +151,7 @@ namespace SPTAG
              }
              else
              {
@@ -643,7 +927,7 @@ index 76f835a..cb22593 100644
                  if (m_options.m_useKV) {
                      if (m_options.m_inPlace) {
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, INT_MAX, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
-@@ -149,7 +159,9 @@ namespace SPTAG
+@@ -149,7 +162,9 @@ namespace SPTAG
                  }
                  else if (m_options.m_useSPDK) {
                      m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_spdkMappingPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold, true, m_options.m_spdkBatchSize, m_options.m_bufferLength));
@@ -654,7 +938,7 @@ index 76f835a..cb22593 100644
                      m_extraSearcher.reset(new ExtraStaticSearcher<T>());
                  }
              }
-@@ -163,6 +175,7 @@ namespace SPTAG
+@@ -163,6 +178,7 @@ namespace SPTAG
  
              omp_set_num_threads(m_options.m_iSSDNumberOfThreads);
  
@@ -662,7 +946,7 @@ index 76f835a..cb22593 100644
              if (m_options.m_useSPDK) {
                  int m_vectorLimit = m_options.m_postingPageLimit * PageSize / (sizeof(T) * m_options.m_dim + sizeof(int) + sizeof(uint8_t));
                  m_versionMap.Initialize(m_options.m_vectorSize, m_index->m_iDataBlockSize, m_index->m_iDataCapacity);
-@@ -255,6 +268,7 @@ namespace SPTAG
+@@ -255,6 +271,7 @@ namespace SPTAG
                  }
                  m_extraSearcher->RefineIndex(vectorReader, m_index);
              }
@@ -670,8 +954,23 @@ index 76f835a..cb22593 100644
  
              return ErrorCode::Success;
          }
-@@ -314,14 +328,26 @@ namespace SPTAG
+@@ -312,28 +329,86 @@ namespace SPTAG
  
+ #pragma region K-NN search
+ 
++#ifdef SPTAG_STATIC_ONLY
++        template<typename T>
++        size_t Index<T>::LoadPostingMembers(uint32_t rows, uint64_t postingBytes)
++        {
++            auto* postings = dynamic_cast<ExtraStaticSearcher<T>*>(m_extraSearcher.get());
++            if (!postings || !m_vectorTranslateMap) {
++                throw std::runtime_error("Static SPFresh routing requires excluded heads and a posting reader");
++            }
++            return postings->LoadPostingMembers(m_index->GetNumSamples(), rows,
++                                                m_options.m_searchPostingPageLimit, postingBytes);
++        }
++#endif
++
          template<typename T>
          ErrorCode Index<T>::SearchIndex(QueryResult &p_query, bool p_searchDeleted) const
 +#ifdef SPTAG_STATIC_ONLY
@@ -696,9 +995,30 @@ index 76f835a..cb22593 100644
 +                p_queryResults = ownedResults.get();
 +            }
  
-             m_index->SearchIndex(*p_queryResults);
+-            m_index->SearchIndex(*p_queryResults);
++#ifdef SPTAG_STATIC_ONLY
++            if (allowed != nullptr) {
++                const auto* bkt = dynamic_cast<const BKT::Index<T>*>(m_index.get());
++                const auto* postings = dynamic_cast<const ExtraStaticSearcher<T>*>(m_extraSearcher.get());
++                if (!bkt || !postings || !postings->HasPostingMembers() || !m_vectorTranslateMap) {
++                    return ErrorCode::Fail;
++                }
++                const auto allows = [&](uint64_t row) {
++                    return row < rows && (allowed[row / 8] & (uint8_t(1) << (row % 8))) != 0;
++                };
++                const auto eligible = [&](SizeType head) {
++                    return allows(m_vectorTranslateMap.get()[head]) || postings->PostingMatches(head, allows);
++                };
++                const auto status = bkt->SearchWithHeadFilter(*p_queryResults, std::cref(eligible));
++                if (status != ErrorCode::Success) return status;
++            } else
++#endif
++            {
++                m_index->SearchIndex(*p_queryResults);
++            }
  
-@@ -330,10 +356,24 @@ namespace SPTAG
+             if (m_extraSearcher != nullptr) {
+                 if (m_workspace.get() == nullptr) {
                      m_workspace.reset(new ExtraWorkSpace());
                      m_workspace->Initialize(m_options.m_maxCheck, m_options.m_hashExp, m_options.m_searchInternalResultNum, min(m_options.m_postingPageLimit, m_options.m_searchPostingPageLimit + 1) << PageSizeEx, m_options.m_enableDataCompression);
                  }
@@ -723,7 +1043,7 @@ index 76f835a..cb22593 100644
                  for (int i = 0; i < p_queryResults->GetResultNum(); ++i)
                  {
                      auto res = p_queryResults->GetResult(i);
-@@ -354,6 +394,17 @@ namespace SPTAG
+@@ -354,6 +429,17 @@ namespace SPTAG
                      m_workspace->m_postingIDs.emplace_back(postingID);
                  }
  
@@ -741,7 +1061,7 @@ index 76f835a..cb22593 100644
                  if (m_vectorTranslateMap.get() != nullptr) p_queryResults->Reverse();
                  m_extraSearcher->SearchIndex(m_workspace.get(), *p_queryResults, m_index, nullptr);
                  p_queryResults->SortResult();
-@@ -361,7 +412,6 @@ namespace SPTAG
+@@ -361,7 +447,6 @@ namespace SPTAG
  
              if (p_query.GetResultNum() < m_options.m_searchInternalResultNum) {
                  std::copy(p_queryResults->GetResults(), p_queryResults->GetResults() + p_query.GetResultNum(), p_query.GetResults());
@@ -749,7 +1069,7 @@ index 76f835a..cb22593 100644
              }
  
              if (p_query.WithMeta() && nullptr != m_pMetadata)
-@@ -845,6 +895,7 @@ namespace SPTAG
+@@ -845,6 +930,7 @@ namespace SPTAG
                  m_index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
                  m_index->UpdateIndex();
  
@@ -757,7 +1077,7 @@ index 76f835a..cb22593 100644
                  if (m_options.m_useKV)
                  {
                      if (m_options.m_inPlace) {
-@@ -863,7 +914,9 @@ namespace SPTAG
+@@ -863,7 +949,9 @@ namespace SPTAG
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_spdkMappingPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold, true, m_options.m_spdkBatchSize));
                      }  
                  }
@@ -768,7 +1088,7 @@ index 76f835a..cb22593 100644
                      if (m_pQuantizer) {
                          m_extraSearcher.reset(new ExtraStaticSearcher<std::uint8_t>());
                      }
-@@ -1134,5 +1187,3 @@ template class SPTAG::SPANN::Index<Type>; \
+@@ -1134,5 +1222,3 @@ template class SPTAG::SPANN::Index<Type>; \
  
  #include "inc/Core/DefinitionList.h"
  #undef DefineVectorValueType

@@ -371,14 +371,28 @@ O(index rows × row-filter lookup) time and ceil(rows / 8) temporary bytes.
 An empty intersection returns no hits after validating the request. The C ABI
 borrows the bitmap only for the synchronous call. Unrestricted calls use no mask.
 
-Centroid navigation remains unfiltered. Translated head hits are filtered before
-the result heap is used for posting refinement. Both mapped and copying posting
-paths check the bitmap before deduplication, vector decoding and distance
-calculation. Excluded rows never consume result slots. A scope guard clears
-borrowed mask pointers on success and failure, including retained workspaces.
-The existing unfiltered C ABI remains available; the additive
-`vortex_spfresh_search_filtered` accepts a bitmap of exactly ceil(rows / 8) bytes,
-with unused high bits zero, or null/zero for no restriction.
+For the raw Float32 backend, BKT admits a head into the shortlist when its
+translated head row or a member of its posting is allowed. Other centroids
+can still guide tree and graph traversal. Both mapped and copying posting paths
+check the row bitmap before deduplication, vector decoding and distance
+calculation. A scope guard clears the borrowed row bitmap on success and failure,
+including retained workspaces. `vortex_spfresh_search_filtered` takes exactly
+ceil(rows / 8) bytes with unused high bits zero, or null/zero for unrestricted
+search.
+
+Tree leaves and graph neighbors share the SDK's checked-leaf counter. A filtered
+search stops adding new checks at `max_check` and can still return candidates
+already in the queue. Tree-center distance evaluations are separate traversal
+work. Posting selection is limited to `internal_results` and the bundle's page
+cap.
+
+Native open reuses the loaded posting directory and head ID translation. It
+retains one 32-bit row ID per posting record, including replicas. Each list's
+offset fits in its existing directory entry. Before allocation, the loader
+bounds the total entry count by the posting file size divided by the record
+stride, including when file ranges overlap. One buffer sized for the largest
+posting payload is used during open. During a query, eligibility checks use
+the borrowed row bitmap and the members of visited heads.
 
 Static searches retain all valid postings selected by the existing head budget.
 They do not apply the nearest head's distance cutoff: a head's distance does not
@@ -388,18 +402,18 @@ and page limits still bound the search; queries may visit more postings within
 them. A regression covers the unrestricted C ABI with all 64 heads inside its
 unchanged budget and verifies the exact top ten for 128 offset queries.
 
-Filtering restricts candidates in the postings reached by ANN. Selective filters
-can still return fewer than k hits or miss nearer matching rows in unvisited
-postings; qualify recall and increase `internal_results`/`max_check` as needed.
-There is no exhaustive fallback or automatic probe expansion. Search remains
-approximate, with the existing 4096-result/probe bound. Snapshot changes still
-require new static generations; no LIRE update path is added.
+Filtering restricts candidates in the postings reached by ANN. Selective
+queries can return fewer than k hits or miss nearer matching rows in unvisited
+postings. Static generations remain snapshot-bound.
 
 The native patch changed, so build in a **new** native directory before enabling
 `native`. Tests in `workspace_tests.cpp` cover mapped/copying paths, rejected
 nearest neighbors, empty/singleton masks, malformed bitmap lengths and workspace
 reuse. A near-head regression also excludes all head rows and allows only farther
 posting rows, checking the exact top four across 64 queries with 64 head probes.
+An 8,192-head fixture covers the 4,096th checked leaf, subsequent graph and tree
+work, empty and posting-only masks, the 64-posting limit, and the resident member
+table's file-derived bound.
 The Rust native tests build and reopen a real Tantivy attribute generation,
 then exercise Tantivy -> row filter -> native search across multiple files whose
 Tantivy document order differs from SPFresh's native ID order.

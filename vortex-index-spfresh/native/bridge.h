@@ -83,6 +83,9 @@ struct SpFreshWorkspaceStats {
     uint32_t check_capacity = 0;
     uint32_t head_check_capacity = 0;
     uint32_t posting_buffer_bytes = 0;
+    uint32_t checked_leaves = 0;
+    uint32_t selected_postings = 0;
+    uint64_t posting_member_bytes = 0;
     int live_posting_workspaces = 0;
     bool thread_detached = false;
 };

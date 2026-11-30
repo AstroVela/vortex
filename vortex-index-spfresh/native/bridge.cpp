@@ -65,6 +65,9 @@ struct Handle {
     std::shared_ptr<SPTAG::COMMON::WorkSpace> bkt_workspace;
     uint32_t workspace_max_check = 0;
     uint32_t workspace_internal_results = 0;
+#ifdef VORTEX_SPFRESH_TESTING
+    uint64_t posting_member_bytes = 0;
+#endif
 };
 
 // A serialized, synchronous call lends this handle's buffers to the current TLS.
@@ -263,6 +266,11 @@ extern "C" int vortex_spfresh_open(const char *root,
             handle->index.GetMemoryIndex()->GetNumDeleted() != 0) {
             throw std::runtime_error("Native schema mismatch or deleted heads");
         }
+        const auto posting_bytes = std::filesystem::file_size(std::filesystem::path(root) / "postings.bin");
+        [[maybe_unused]] const auto member_bytes = handle->index.LoadPostingMembers(rows, posting_bytes);
+#ifdef VORTEX_SPFRESH_TESTING
+        handle->posting_member_bytes = member_bytes;
+#endif
         handle->index.SetReady(true);
         *output = handle.release();
     });
@@ -336,7 +344,7 @@ extern "C" int vortex_spfresh_search_filtered(void *opaque,
                     throw std::runtime_error("Non-finite query component");
                 }
             }
-            SPTAG::QueryResult result(vector, static_cast<int>(k), false);
+            SPTAG::COMMON::QueryResultSet<float> result(vector, static_cast<int>(k));
             check(handle.index.SearchIndexFiltered(result, allowed, handle.rows), "SearchIndexFiltered");
             for (uint32_t rank = 0; rank < k; ++rank) {
                 const auto &hit = *result.GetResult(static_cast<int>(rank));
@@ -417,14 +425,17 @@ SpFreshWorkspaceStats vortex_spfresh_test_workspaces(void *opaque) {
         const auto &handle = *static_cast<Handle *>(opaque);
         stats.postings = handle.spann_workspace.get();
         stats.heads = handle.bkt_workspace.get();
+        stats.posting_member_bytes = handle.posting_member_bytes;
         if (handle.bkt_workspace) {
             stats.head_check_capacity = handle.bkt_workspace->nodeCheckStatus.MaxCheck();
+            stats.checked_leaves = handle.bkt_workspace->m_iNumberOfCheckedLeaves;
         }
         if (handle.spann_workspace) {
             auto &workspace = *handle.spann_workspace;
             stats.internal_results = static_cast<uint32_t>(workspace.m_pageBuffers.size());
             stats.check_capacity = workspace.m_deduper.MaxCheck();
             stats.posting_buffer_bytes = workspace.m_pageBuffers[0].GetPageSize();
+            stats.selected_postings = static_cast<uint32_t>(workspace.m_postingIDs.size());
         }
     }
     return stats;
