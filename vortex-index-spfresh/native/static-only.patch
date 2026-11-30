@@ -83,10 +83,50 @@ index 915205a..0f02ef0 100644
 \ No newline at end of file
 +#endif // _SPTAG_COMMON_DATASET_H_
 diff --git a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
-index 345107a..858f168 100644
+index 345107a..390b9e6 100644
 --- a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
-@@ -106,6 +106,7 @@ namespace SPTAG
+@@ -83,6 +83,39 @@ namespace SPTAG
+             }
+         };
+ 
++        inline bool CutPostingKeepingCoverage(std::vector<Edge>::iterator first,
++                                              std::vector<Edge>::iterator last,
++                                              size_t limit,
++                                              std::vector<std::atomic_int>& replicaCount)
++        {
++            const size_t size = last - first;
++            if (size <= limit) return true;
++
++            size_t remainingDrops = size - limit;
++            auto cursor = last;
++            auto retainedStart = last;
++            // The posting is ordered by distance. Keep the last copy of each row
++            // and compact the retained suffix in the same order.
++            while (cursor != first && remainingDrops > 0)
++            {
++                --cursor;
++                auto& replicas = replicaCount[cursor->tonode];
++                if (replicas > 1)
++                {
++                    --replicas;
++                    --remainingDrops;
++                }
++                else
++                {
++                    *--retainedStart = *cursor;
++                }
++            }
++            if (remainingDrops != 0) return false;
++
++            std::move(retainedStart, last, cursor);
++            return true;
++        }
++
+ #define DecompressPosting(){\
+         p_postingListFullData = (char*)p_exWorkSpace->m_decompressBuffer.GetBuffer(); \
+         if (listInfo->listEleCount != 0) { \
+@@ -106,6 +139,7 @@ namespace SPTAG
              uint64_t offsetVectorID, offsetVector;\
              (this->*m_parsePosting)(offsetVectorID, offsetVector, i, listInfo->listEleCount);\
              int vectorID = *(reinterpret_cast<int*>(p_postingListFullData + offsetVectorID));\
@@ -94,7 +134,7 @@ index 345107a..858f168 100644
              if (p_exWorkSpace->m_deduper.CheckAndSet(vectorID)) continue; \
              (this->*m_parseEncoding)(p_index, listInfo, (ValueType*)(p_postingListFullData + offsetVector));\
              auto distance2leaf = p_index->ComputeDistance(queryResults.GetQuantizedTarget(), p_postingListFullData + offsetVector); \
-@@ -260,6 +261,35 @@ namespace SPTAG
+@@ -260,6 +294,35 @@ namespace SPTAG
                      }
  #endif
  #else // sync read
@@ -130,6 +170,29 @@ index 345107a..858f168 100644
                      auto numRead = indexFile->ReadBinary(totalBytes, buffer, listInfo->listOffset);
                      if (numRead != totalBytes) {
                          LOG(Helper::LogLevel::LL_Error, "File %s read bytes, expected: %zu, acutal: %llu.\n", m_extraFullGraphFile.c_str(), totalBytes, numRead);
+@@ -559,17 +622,16 @@ namespace SPTAG
+                     }
+                 }
+ 
+-#pragma omp parallel for schedule(dynamic)
++                // Each cut changes the counts used by subsequent postings.
+                 for (int i = 0; i < postingListSize.size(); ++i)
+                 {
+                     if (postingListSize[i] <= postingSizeLimit) continue;
+ 
+-                    std::size_t selectIdx = std::lower_bound(selections.m_selections.begin(), selections.m_selections.end(), i, Selection::g_edgeComparer) - selections.m_selections.begin();
+-
+-                    for (size_t dropID = postingSizeLimit; dropID < postingListSize[i]; ++dropID)
++                    auto first = std::lower_bound(selections.m_selections.begin(), selections.m_selections.end(), i, Selection::g_edgeComparer);
++                    if (!CutPostingKeepingCoverage(first, first + postingListSize[i], postingSizeLimit, replicaCount))
+                     {
+-                        int tonode = selections.m_selections[selectIdx + dropID].tonode;
+-                        --replicaCount[tonode];
++                        LOG(Helper::LogLevel::LL_Error, "Cannot cut static posting %d to %d entries while retaining row coverage.\n", i, postingSizeLimit);
++                        return false;
+                     }
+                     postingListSize[i] = postingSizeLimit;
+                 }
 diff --git a/AnnService/inc/Core/SPANN/IExtraSearcher.h b/AnnService/inc/Core/SPANN/IExtraSearcher.h
 index 2f056ec..03f36db 100644
 --- a/AnnService/inc/Core/SPANN/IExtraSearcher.h

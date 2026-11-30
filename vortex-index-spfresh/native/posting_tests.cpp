@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -64,6 +65,37 @@ std::string read_bytes(const std::filesystem::path &path) {
     std::ifstream file(path, std::ios::binary);
     require(bool(file), "Cannot read test file");
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+void test_posting_cut_preserves_coverage() {
+    const std::array<SPTAG::SizeType, 9> rows {0, 1, 2, 3, 0, 2, 4, 5, 5};
+    std::vector<SPTAG::Edge> edges(rows.size());
+    std::vector<std::atomic_int> replicas(6);
+    for (auto &count : replicas) {
+        count = 0;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        edges[i].node = i / 4;
+        edges[i].distance = static_cast<float>(i % 4);
+        edges[i].tonode = rows[i];
+        ++replicas[rows[i]];
+    }
+
+    const auto second = edges.begin() + 4;
+    const auto third = edges.begin() + 8;
+    require(SPTAG::SPANN::CutPostingKeepingCoverage(edges.begin(), second, 2, replicas),
+            "Posting cut failed despite having enough redundant replicas");
+    require(edges[0].tonode == 1 && edges[1].tonode == 3,
+            "Posting cut lost a sole replica or changed the retained order");
+
+    require(SPTAG::SPANN::CutPostingKeepingCoverage(second, third, 3, replicas),
+            "Posting cut failed to remove a redundant tail entry");
+    require(edges[4].tonode == 0 && edges[5].tonode == 2 && edges[6].tonode == 4 && edges[8].tonode == 5,
+            "Posting cut changed the safe prefix or a neighboring posting");
+    require(std::all_of(replicas.begin(), replicas.end(), [](const auto &count) { return count == 1; }),
+            "Posting cut did not track the remaining replicas across postings");
+    require(!SPTAG::SPANN::CutPostingKeepingCoverage(second, second + 3, 2, replicas),
+            "Posting cut accepted a capacity that would drop a sole replica");
 }
 
 void test_reader(const std::filesystem::path &root) {
@@ -333,6 +365,7 @@ void test_bridge_toggle(const Fixture &fixture) {
 int main() {
     try {
         Scratch scratch;
+        test_posting_cut_preserves_coverage();
         test_reader(scratch.path);
         Fixture fixture(scratch.path / "index");
         test_processing(fixture);
