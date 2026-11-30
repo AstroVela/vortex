@@ -206,7 +206,21 @@ Require k <= internal_results <= 4096, internal_results <= max_check <= 1048576,
 and search_pages == the bundle page limit. Posting reads are truncated by the
 bundle page limit when the index is opened; in this static path a smaller
 per-query search_pages would shrink the native read buffers without reducing
-IO, so values below the page limit are rejected. The provider limits
+IO, so values below the page limit are rejected.
+
+At open, the static reader derives one owning head per native row from the
+head IDs and posting memberships. It prefers the owner with fewer posting
+pages and breaks ties by head ordinal. The table uses one 32-bit ordinal per
+row and lives with the opened generation.
+
+For an allow bitmap, the planner can resolve up to `max_check` allowed rows
+and select up to `internal_results` distinct owners. When those limits cover
+the entire bitmap, the search takes the selected heads and postings directly
+into the existing deduplication and top-k logic. It scores a selected head's
+row only when the same bitmap admits it. Searches whose owner selection
+exceeds either limit use bounded filter-aware BKT. Unfiltered searches use BKT.
+
+The provider limits
 materialized bytes, mapping rows, batch vectors and posting-buffer allocation
 separately. Those are not a total native RSS limit or global disk quota. Each
 handle costs a full artifact copy and retains its own in-memory head index,

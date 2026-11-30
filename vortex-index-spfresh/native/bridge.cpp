@@ -67,6 +67,8 @@ struct Handle {
     uint32_t workspace_internal_results = 0;
 #ifdef VORTEX_SPFRESH_TESTING
     uint64_t posting_member_bytes = 0;
+    uint64_t posting_owner_bytes = 0;
+    SPTAG::SPANN::SearchStats search_stats;
 #endif
 };
 
@@ -267,9 +269,10 @@ extern "C" int vortex_spfresh_open(const char *root,
             throw std::runtime_error("Native schema mismatch or deleted heads");
         }
         const auto posting_bytes = std::filesystem::file_size(std::filesystem::path(root) / "postings.bin");
-        [[maybe_unused]] const auto member_bytes = handle->index.LoadPostingMembers(rows, posting_bytes);
+        [[maybe_unused]] const auto [member_bytes, owner_bytes] = handle->index.LoadPostingMembers(rows, posting_bytes);
 #ifdef VORTEX_SPFRESH_TESTING
         handle->posting_member_bytes = member_bytes;
+        handle->posting_owner_bytes = owner_bytes;
 #endif
         handle->index.SetReady(true);
         *output = handle.release();
@@ -337,6 +340,11 @@ extern "C" int vortex_spfresh_search_filtered(void *opaque,
         set("MaxCheck", max_check, "BuildSSDIndex");
         set("SearchInternalResultNum", internal_results, "BuildSSDIndex");
         set("SearchPostingPageLimit", search_pages, "BuildSSDIndex");
+#ifdef VORTEX_SPFRESH_TESTING
+        auto *stats = &handle.search_stats;
+#else
+        constexpr auto stats = nullptr;
+#endif
         for (uint32_t query = 0; query < count; ++query) {
             const float *vector = queries + static_cast<size_t>(query) * dimension;
             for (uint32_t component = 0; component < dimension; ++component) {
@@ -345,7 +353,7 @@ extern "C" int vortex_spfresh_search_filtered(void *opaque,
                 }
             }
             SPTAG::COMMON::QueryResultSet<float> result(vector, static_cast<int>(k));
-            check(handle.index.SearchIndexFiltered(result, allowed, handle.rows), "SearchIndexFiltered");
+            check(handle.index.SearchIndexFiltered(result, allowed, handle.rows, stats), "SearchIndexFiltered");
             for (uint32_t rank = 0; rank < k; ++rank) {
                 const auto &hit = *result.GetResult(static_cast<int>(rank));
                 if (hit.VID < -1 || hit.VID >= static_cast<int>(handle.rows) ||
@@ -390,6 +398,12 @@ extern "C" int vortex_spfresh_search_heads(void *opaque,
         const auto memory = handle.index.GetMemoryIndex();
         SPTAG::QueryResult result(query, static_cast<int>(probes), false);
         check(memory->SearchIndex(result), "Search head index");
+#ifdef VORTEX_SPFRESH_TESTING
+        handle.search_stats.m_directHeadCount = -1;
+        handle.search_stats.m_directHeadDistances = 0;
+        handle.search_stats.m_exCheck = 0;
+        handle.search_stats.m_diskAccessCount = 0;
+#endif
         for (uint32_t rank = 0; rank < probes; ++rank) {
             const auto &hit = *result.GetResult(static_cast<int>(rank));
             if (hit.VID < -1 || hit.VID >= memory->GetNumSamples() ||
@@ -426,9 +440,16 @@ SpFreshWorkspaceStats vortex_spfresh_test_workspaces(void *opaque) {
         stats.postings = handle.spann_workspace.get();
         stats.heads = handle.bkt_workspace.get();
         stats.posting_member_bytes = handle.posting_member_bytes;
+        stats.posting_owner_bytes = handle.posting_owner_bytes;
+        stats.direct_heads = handle.search_stats.m_directHeadCount;
+        stats.direct_head_distances = handle.search_stats.m_directHeadDistances;
+        stats.posting_distances = handle.search_stats.m_exCheck;
+        stats.posting_pages = handle.search_stats.m_diskAccessCount;
         if (handle.bkt_workspace) {
             stats.head_check_capacity = handle.bkt_workspace->nodeCheckStatus.MaxCheck();
-            stats.checked_leaves = handle.bkt_workspace->m_iNumberOfCheckedLeaves;
+            if (stats.direct_heads < 0) {
+                stats.checked_leaves = handle.bkt_workspace->m_iNumberOfCheckedLeaves;
+            }
         }
         if (handle.spann_workspace) {
             auto &workspace = *handle.spann_workspace;
