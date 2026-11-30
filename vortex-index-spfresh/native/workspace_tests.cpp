@@ -380,9 +380,11 @@ void test_masked_posting_radius(const Fixture &fixture) {
                 error);
         for (size_t rank = 0; rank < ids.size(); ++rank) {
             require(ids[rank] == int32_t(eligible[rank].second),
-                    "Unfiltered head radius pruned eligible postings");
+                    "Filtered search missed an eligible posting");
         }
-        cached(handle.get(), fixture);
+        const auto stats = vortex_spfresh_test_workspaces(handle.get());
+        require(stats.thread_detached && stats.postings && !stats.heads && stats.direct_heads > 0 && stats.direct_heads <= 16,
+                "Sparse route did not retain a private posting workspace");
     }
     fixture.search(handle.get(), 7);
 }
@@ -445,21 +447,27 @@ struct RoutingFixture {
         auto out = fixture_file(path / "postings.bin");
         for (int32_t value : {heads, rows, 1, header_pages}) write_value(out, value);
         for (int32_t head = 0; head < heads; ++head) {
-            // 65 populated near postings and two copies of the last non-head row.
+            // 65 near postings and two copies of the last non-head row.
             const int32_t slot = head >= 1 && head <= probes + 1 ? head - 1
                 : (head == check - 1 || head == check ? probes + 1 : -1);
             const int32_t count = alias_payload ? 2 : (slot >= 0 ? 1 : 0);
+            const bool crosses_page = !alias_payload && head == check - 1;
+            const uint16_t offset = crosses_page ? 4092 : (alias_payload || slot < 0 ? 0 : slot * 8);
             write_value(out, int32_t(0));
-            write_value(out, static_cast<uint16_t>(alias_payload || slot < 0 ? 0 : slot * 8));
+            write_value(out, offset);
             write_value(out, count);
-            write_value(out, static_cast<uint16_t>(count > 0));
+            const uint16_t page_count = count == 0 ? 0 : (crosses_page ? 2 : 1);
+            write_value(out, page_count);
         }
         out.seekp(header_pages * 4096);
         for (int32_t slot = 0; slot < rows - heads; ++slot) {
             write_value(out, heads + slot);
             write_value(out, static_cast<float>(slot) + 0.25F);
         }
-        out.seekp((header_pages + 1) * 4096 - 1);
+        out.seekp(header_pages * 4096 + 4092);
+        write_value(out, boundary_member);
+        write_value(out, static_cast<float>(boundary_member - heads) + 0.25F);
+        out.seekp((header_pages + 2) * 4096 - 1);
         write_value(out, uint8_t(0));
     }
 
@@ -481,7 +489,7 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     // The boundary member is replicated in two lists, so it contributes two slots.
     constexpr uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
     const auto run = [&](void *handle, const std::vector<int32_t> &allowed,
-                         std::array<int32_t, 4> expected, uint32_t expected_postings,
+                         std::array<int32_t, 4> expected,
                          uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes) {
         std::vector<uint8_t> mask((rows + 7) / 8);
         for (auto row : allowed) mask[row / 8] |= uint8_t(1) << (row % 8);
@@ -499,24 +507,62 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
             require(distances[rank] == value * value, "Incorrect boundary candidate distance");
         }
         const auto stats = vortex_spfresh_test_workspaces(handle);
-        require(stats.checked_leaves == limit, "Filtered BKT did not honor the checked-leaf limit");
-        require(stats.selected_postings == expected_postings && stats.posting_buffer_bytes == pages * 4096,
+        require(stats.checked_leaves + stats.direct_head_distances <= limit,
+                "Filtered search exceeded the head-check budget");
+        require(stats.selected_postings <= shortlist && stats.posting_buffer_bytes == pages * 4096,
                 "Filtered routing changed the posting or page budget");
-        require(stats.posting_member_bytes == member_bytes, "Routing did not retain one ID per posting record");
+        require(stats.posting_member_bytes == member_bytes && stats.posting_owner_bytes == rows * sizeof(int32_t),
+                "Routing metadata did not meet the posting and owner bounds");
+        return stats;
+    };
+    const auto with_far_heads = [&](std::vector<int32_t> allowed, uint32_t shortlist) {
+        for (int32_t head = heads - 128; allowed.size() <= shortlist; ++head) allowed.push_back(head);
+        return allowed;
     };
 
     {
         auto handle = fixture.open();
         require(vortex_spfresh_test_workspaces(handle.get()).posting_member_bytes == member_bytes,
                 "Routing membership must be prepared before querying");
-        run(handle.get(), {}, {-1, -1, -1, -1}, 0);
-        run(handle.get(), {check - 1, check}, {check - 1, -1, -1, -1}, 1);
-        run(handle.get(), {RoutingFixture::boundary_member}, {RoutingFixture::boundary_member, -1, -1, -1}, 1);
-        run(handle.get(), {3, 4}, {3, -1, -1, -1}, 1, 4, 4);
+        const auto empty = run(handle.get(), {}, {-1, -1, -1, -1});
+        require(empty.direct_heads == 0 && !empty.heads && empty.posting_pages == 0, "Empty filter did search work");
+
+        const auto member = run(handle.get(), {RoutingFixture::boundary_member},
+                                {RoutingFixture::boundary_member, -1, -1, -1});
+        require(member.direct_heads == 1 && member.posting_distances == 1 && member.posting_pages == 1,
+                "Routing did not choose the replica with fewer pages");
+
+        const auto mixed = run(handle.get(), {check - 1, RoutingFixture::boundary_member, heads - 1},
+                               {RoutingFixture::boundary_member, check - 1, heads - 1, -1});
+        require(mixed.direct_heads == 3 && mixed.direct_head_distances == 2 && mixed.selected_postings == 2 &&
+                    mixed.posting_distances == 1 && mixed.posting_pages == 3,
+                "Direct routing lost a head row or scored a replica twice");
 
         std::vector<int32_t> posting_rows;
-        for (int32_t id = heads; id < RoutingFixture::boundary_member; ++id) posting_rows.push_back(id);
-        run(handle.get(), posting_rows, {heads, heads + 1, heads + 2, heads + 3}, probes);
+        for (int32_t id = heads; id < heads + probes; ++id) posting_rows.push_back(id);
+        const std::array<int32_t, 4> top {heads, heads + 1, heads + 2, heads + 3};
+        const auto exactly = run(handle.get(), posting_rows, top);
+        require(exactly.direct_heads == probes && exactly.selected_postings == probes &&
+                    exactly.posting_distances == probes && exactly.posting_pages == probes && !exactly.heads,
+                "64 distinct owners did not use the bounded direct route");
+        posting_rows.push_back(heads + probes);
+        const auto over = run(handle.get(), posting_rows, top);
+        require(over.direct_heads == -1 && over.checked_leaves == check && over.selected_postings == probes,
+                "65 distinct owners did not use bounded BKT");
+        require(run(handle.get(), {}, {-1, -1, -1, -1}).checked_leaves == 0,
+                "Direct search reported stale BKT checks from the same handle");
+
+        const auto at_boundary = run(handle.get(), with_far_heads({check - 1, check}, probes),
+                                     {check - 1, -1, -1, -1});
+        require(at_boundary.direct_heads == -1 && at_boundary.checked_leaves == check &&
+                    at_boundary.selected_postings == 1,
+                "BKT lost the last admitted tree leaf");
+        const auto small = run(handle.get(), with_far_heads({3, 4}, 4), {3, -1, -1, -1}, 4, 4);
+        require(small.direct_heads == -1 && small.checked_leaves == 4 && small.selected_postings == 1,
+                "BKT exceeded the shortened initial tree budget");
+        const auto row_limit = run(handle.get(), {1, 2, 3, heads, heads + 1}, {heads, 1, heads + 1, 2}, 4, 4);
+        require(row_limit.direct_heads == -1 && row_limit.checked_leaves == 4,
+                "Direct owner lookups exceeded the row-check budget");
     }
 
     // Two graph neighbors spend the last two checks. A third neighbor and the
@@ -524,8 +570,10 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     fixture.graph(true);
     {
         auto handle = fixture.open();
-        run(handle.get(), {check - 3, check - 2, heads - 3, heads - 2, heads - 1},
-            {check - 3, heads - 3, heads - 2, -1}, 0);
+        const auto queued = run(handle.get(), with_far_heads({check - 3, check - 2, heads - 3, heads - 2, heads - 1}, probes),
+                                {check - 3, heads - 3, heads - 2, -1});
+        require(queued.direct_heads == -1 && queued.checked_leaves == check && queued.selected_postings == 0,
+                "BKT did not finish only the admitted graph neighbors at the cap");
     }
 
     fixture.postings(true);
