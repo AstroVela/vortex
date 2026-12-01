@@ -24,7 +24,9 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_metrics::DefaultMetricsRegistry;
 
+use crate::InstrumentedReadAt;
 use crate::VortexReadAt;
 use crate::compat::Compat;
 use crate::runtime::Task;
@@ -148,6 +150,7 @@ fn checked_file_batch_observes_size_on_the_blocking_worker() -> VortexResult<()>
             file.path(),
             TokioRuntime::current(),
         )?));
+        let reader = InstrumentedReadAt::new(reader, &DefaultMetricsRegistry::default());
         let expected = TEST_DATA.len() as u64;
         let memory = ByteBuffer::from(TEST_DATA.to_vec());
         let sources: [&dyn VortexReadAt; 2] = [&reader, &memory];
