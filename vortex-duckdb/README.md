@@ -144,7 +144,7 @@ assigned starting at one in the supplied order.
 SELECT * FROM vortex_index_build(
     ['/data/a.vortex', '/data/b.vortex'], '/indexes/embedding.json',
     'embedding', 'spfresh.static',
-    '{"format_version":1,"dimension":8,"head_count":64,"posting_page_limit":12,"replicas":4}'
+    '{"format_version":3,"dimension":8,"head_count":64,"posting_page_limit":12,"replicas":4}'
 );
 
 SELECT rank, file_id, row_offset, distance, "row".id

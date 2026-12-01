@@ -241,16 +241,12 @@ extern "C" int vortex_spfresh_build(const char *root,
     });
 }
 
-extern "C" int vortex_spfresh_open(const char *root,
-                                   uint32_t dimension,
-                                   uint32_t rows,
-                                   uint32_t posting_pages,
-                                   void **output,
-                                   char *error) {
+static int open_index(const char *root, uint32_t dimension, uint32_t rows, uint32_t posting_pages,
+                      bool sealed, uint64_t external_posting_bytes, void **output, char *error) {
     *output = nullptr;
     return boundary(error, [&] {
-        if (dimension == 0 || dimension > 4096 || rows == 0 || rows > INT32_MAX || posting_pages == 0 ||
-            posting_pages > 4096) {
+        if ((sealed && external_posting_bytes == 0) || dimension == 0 || dimension > 4096 ||
+            rows == 0 || rows > INT32_MAX || posting_pages == 0 || posting_pages > 4096) {
             throw std::runtime_error("Invalid SPFresh bundle dimensions or page limit");
         }
         auto handle = std::make_unique<Handle>();
@@ -268,7 +264,7 @@ extern "C" int vortex_spfresh_open(const char *root,
         set("Base", "Dim", std::to_string(dimension));
         set("Base", "VectorSize", std::to_string(rows));
         set("Base", "IndexDirectory", root);
-        set("Base", "SSDIndex", "postings.bin");
+        set("Base", "SSDIndex", sealed ? "routing.bin" : "postings.bin");
         set("Base", "DataBlockSize", "1024");
         set("Base", "DataCapacity", std::to_string(rows));
         set("BuildHead", "DistCalcMethod", "L2");
@@ -300,8 +296,13 @@ extern "C" int vortex_spfresh_open(const char *root,
             handle->index.GetMemoryIndex()->GetNumDeleted() != 0) {
             throw std::runtime_error("Native schema mismatch or deleted heads");
         }
-        const auto posting_bytes = std::filesystem::file_size(std::filesystem::path(root) / "postings.bin");
-        [[maybe_unused]] const auto [member_bytes, owner_bytes] = handle->index.LoadPostingMembers(rows, posting_bytes);
+        const auto directory = std::filesystem::path(root);
+        const auto posting_bytes = sealed ? external_posting_bytes
+                                          : std::filesystem::file_size(directory / "postings.bin");
+        const auto routing_bytes = sealed ? std::filesystem::file_size(directory / "routing.bin") : 0;
+        [[maybe_unused]] const auto [member_bytes, owner_bytes] =
+            handle->index.LoadPostingMembers(rows, posting_bytes, routing_bytes);
+        if (sealed) handle->reader.reset();
 #ifdef VORTEX_SPFRESH_TESTING
         handle->posting_member_bytes = member_bytes;
         handle->posting_owner_bytes = owner_bytes;
@@ -309,6 +310,16 @@ extern "C" int vortex_spfresh_open(const char *root,
         handle->index.SetReady(true);
         *output = handle.release();
     });
+}
+
+extern "C" int vortex_spfresh_open(const char *root, uint32_t dimension, uint32_t rows, uint32_t pages,
+                                   void **output, char *error) {
+    return open_index(root, dimension, rows, pages, false, 0, output, error);
+}
+
+extern "C" int vortex_spfresh_open_routed(const char *root, uint32_t dimension, uint32_t rows, uint32_t pages,
+                                          uint64_t posting_bytes, void **output, char *error) {
+    return open_index(root, dimension, rows, pages, true, posting_bytes, output, error);
 }
 
 extern "C" int vortex_spfresh_prepare(void *opaque, const float *query, uint32_t dimension, uint32_t k,
@@ -518,6 +529,7 @@ extern "C" int vortex_spfresh_search_filtered(void *opaque,
                 buffers[i] = {next, ranges[i].length};
                 next += ranges[i].length;
             }
+            if (!handle.reader) throw std::runtime_error("Sealed routing requires external posting buffers");
             if (size && !handle.reader->BatchReadFile(requests.data(), size)) {
                 throw std::runtime_error("Static posting batch read failed");
             }

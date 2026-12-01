@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
@@ -13,6 +14,8 @@ use parking_lot::Mutex;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+#[cfg(feature = "range-io")]
+use vortex_io::VortexReadAt;
 
 use super::ARTIFACTS;
 use super::LocalGeneration;
@@ -98,16 +101,51 @@ impl LocalIndexOpen {
                 |_| Ok(()),
             )?;
         }
+        let inventory = inventory(&self.metadata);
+        Ok(self.into_store(inventory))
+    }
+
+    /// Bind one artifact of this authenticated manifest to a version-pinned range source.
+    ///
+    /// The returned store verifies local files on read or materialization. Its local file
+    /// inventory excludes the external artifact. Providers must validate fetched ranges
+    /// against the generation's integrity metadata before exposing results. The source
+    /// and its immutable object identity belong to the caller's pinned read view.
+    #[cfg(feature = "range-io")]
+    pub fn with_external_artifact(
+        self,
+        artifact: &IndexArtifact,
+        source: Arc<dyn VortexReadAt>,
+    ) -> VortexResult<(Arc<dyn IndexStore>, IndexMetadata)> {
+        let mut local = inventory(&self.metadata);
+        if local.remove(&artifact.path).as_ref() != Some(artifact) {
+            vortex_bail!("External artifact does not match the generation inventory");
+        }
+        let (store, metadata) = self.into_store(local);
         Ok((
+            Arc::new(ExternalArtifactStore {
+                store,
+                artifact: artifact.clone(),
+                source,
+            }),
+            metadata,
+        ))
+    }
+
+    fn into_store(
+        self,
+        local: BTreeMap<String, IndexArtifact>,
+    ) -> (LocalIndexStore, IndexMetadata) {
+        (
             LocalIndexStore {
                 directory: self.directory,
                 artifacts: self.artifacts,
                 generation: self.metadata.generation.clone(),
                 limits: self.limits,
-                state: Mutex::new(State::Sealed(inventory(&self.metadata))),
+                state: Mutex::new(State::Sealed(local)),
             },
             self.metadata,
-        ))
+        )
     }
 
     /// Copy and verify the entire generation once into an immutable private store.
@@ -150,6 +188,42 @@ impl LocalIndexOpen {
             }),
             self.metadata,
         ))
+    }
+}
+
+#[cfg(feature = "range-io")]
+struct ExternalArtifactStore {
+    store: LocalIndexStore,
+    artifact: IndexArtifact,
+    source: Arc<dyn VortexReadAt>,
+}
+
+#[cfg(feature = "range-io")]
+#[async_trait]
+impl IndexStore for ExternalArtifactStore {
+    async fn read(&self, artifact: &IndexArtifact) -> VortexResult<Bytes> {
+        self.store.read(artifact).await
+    }
+
+    async fn write(&self, _path: &str, _data: Bytes) -> VortexResult<IndexArtifact> {
+        vortex_bail!("An externally pinned generation is read-only");
+    }
+
+    fn as_local_files(&self) -> Option<&dyn LocalIndexFiles> {
+        Some(&self.store)
+    }
+
+    fn range_reader(
+        &self,
+        artifact: &IndexArtifact,
+    ) -> VortexResult<Option<Arc<dyn VortexReadAt>>> {
+        if artifact.path != self.artifact.path {
+            return Ok(None);
+        }
+        if artifact != &self.artifact {
+            vortex_bail!("External artifact does not match the generation inventory");
+        }
+        Ok(Some(Arc::clone(&self.source)))
     }
 }
 

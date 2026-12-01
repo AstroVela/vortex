@@ -33,6 +33,7 @@ use vortex_index::IndexStore;
 use vortex_session::VortexSession;
 
 use crate::SpFreshBundle;
+use crate::bundle::ImportEncoding;
 use crate::bundle::NATIVE_FILES;
 use crate::bundle::import_bundle_impl;
 use crate::bundle::validate_metadata;
@@ -49,7 +50,7 @@ use crate::validate;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpFreshBuildOptions {
-    /// Build configuration version: 1 for original postings, 2 for RaBitQ.
+    /// Raw Float32 uses version 3. RaBitQ uses version 2.
     pub format_version: u32,
     /// Number of Float32 components per vector, 1..=4096.
     pub dimension: u32,
@@ -62,15 +63,34 @@ pub struct SpFreshBuildOptions {
     pub posting_page_limit: u32,
     /// Maximum posting replicas per non-head vector, 1..=8.
     pub replicas: u32,
-    /// Version 2 requires RaBitQ options; version 1 requires this to be absent.
+    /// Version 2 requires RaBitQ options. Raw version 3 omits them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rabitq: Option<RaBitQBuildOptions>,
 }
 
 impl SpFreshBuildOptions {
+    fn parse(bytes: &[u8]) -> VortexResult<Self> {
+        if bytes.len() > 4096 {
+            vortex_bail!("SPFresh build options exceed 4096 bytes");
+        }
+        serde_json::from_slice(bytes).map_err(|err| vortex_err!("SPFresh build options: {err}"))
+    }
+
+    fn artifact_version(&self) -> VortexResult<u32> {
+        let expected = if self.rabitq.is_some() {
+            crate::SPFRESH_RABITQ_FORMAT_VERSION
+        } else {
+            crate::SPFRESH_FORMAT_VERSION
+        };
+        if self.format_version != expected {
+            vortex_bail!("Unsupported SPFresh build format or quantization");
+        }
+        Ok(expected)
+    }
+
     pub(crate) fn validate(&self, rows: u32) -> VortexResult<()> {
-        if self.format_version != if self.rabitq.is_some() { 2 } else { 1 }
-            || rows < 64
+        self.artifact_version()?;
+        if rows < 64
             || !(1..=4096).contains(&self.dimension)
             || self.head_count < 32
             || self.head_count >= rows
@@ -166,6 +186,10 @@ fn validate_scratch(root: &Path) -> VortexResult<()> {
 
 #[async_trait]
 impl IndexBuilder for SpFreshIndexBuilder {
+    fn artifact_version(&self, backend_options: &[u8]) -> VortexResult<u32> {
+        SpFreshBuildOptions::parse(backend_options)?.artifact_version()
+    }
+
     /// Return durable artifact metadata after native validation and a successful reopen.
     ///
     /// This does not seal the store or publish a generation. The owner must seal,
@@ -187,11 +211,7 @@ impl IndexBuilder for SpFreshIndexBuilder {
         if store.as_local_files().is_none() {
             vortex_bail!("SPFresh build requires a local-file store");
         }
-        if request.backend_options.len() > 4096 {
-            vortex_bail!("SPFresh build options exceed 4096 bytes");
-        }
-        let options: SpFreshBuildOptions = serde_json::from_slice(&request.backend_options)
-            .map_err(|err| vortex_err!("SPFresh build options: {err}"))?;
+        let options = SpFreshBuildOptions::parse(&request.backend_options)?;
         let count = metadata
             .snapshot
             .files
@@ -285,7 +305,21 @@ impl IndexBuilder for SpFreshIndexBuilder {
         if bytes > self.limits.max_native_artifact_bytes {
             vortex_bail!("SPFresh build exceeds native artifact byte limit");
         }
-        validate::native_files(&root, bundle)?;
+        let encoding = if let Some(options) = options.rabitq {
+            validate::native_files(&root, bundle)?;
+            ImportEncoding::RaBitQ(options)
+        } else {
+            ImportEncoding::Raw {
+                routing: Some(validate::routing(
+                    &root,
+                    bundle,
+                    crate::posting_manifest::routing_budget(
+                        fs::metadata(root.join("postings.bin"))?.len(),
+                        self.limits.max_native_artifact_bytes - bytes,
+                    )?,
+                )?),
+            }
+        };
         drop(Native::open(&root, bundle)?);
         metadata.validate_for(source.snapshot())?;
         if let Some(options) = options.rabitq {
@@ -304,7 +338,8 @@ impl IndexBuilder for SpFreshIndexBuilder {
             &root,
             bundle,
             &rows,
-            options.rabitq,
+            encoding,
+            self.limits.max_native_artifact_bytes - bytes,
         )
         .await
     }

@@ -15,9 +15,11 @@ use std::path::Path;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+#[cfg(feature = "native")]
 use vortex_index::RowAddress;
 
 use crate::SpFreshBundle;
+#[cfg(feature = "native")]
 use crate::bundle::ROW_MAGIC;
 
 fn bytes<const N: usize>(reader: &mut impl Read) -> VortexResult<[u8; N]> {
@@ -39,6 +41,7 @@ fn reader(path: &Path) -> VortexResult<(BufReader<File>, u64)> {
     Ok((BufReader::new(file), size))
 }
 
+#[cfg(feature = "native")]
 pub(crate) fn mapping(path: &Path, rows: u32) -> VortexResult<Vec<RowAddress>> {
     let (mut input, size) = reader(path)?;
     if size != 16 + 16 * u64::from(rows)
@@ -57,7 +60,7 @@ pub(crate) fn mapping(path: &Path, rows: u32) -> VortexResult<Vec<RowAddress>> {
         .collect()
 }
 
-pub(crate) fn native_files(root: &Path, bundle: SpFreshBundle) -> VortexResult<()> {
+pub(crate) fn head_files(root: &Path, bundle: SpFreshBundle) -> VortexResult<Vec<u32>> {
     let (mut vectors, size) = reader(&root.join("vectors.bin"))?;
     let heads = int(&mut vectors)?;
     if heads <= 0
@@ -77,6 +80,7 @@ pub(crate) fn native_files(root: &Path, bundle: SpFreshBundle) -> VortexResult<(
         vortex_bail!("Invalid SPFresh head ID length");
     }
     let mut seen = vec![false; bundle.rows as usize];
+    let mut head_rows = Vec::with_capacity(heads as usize);
     for _ in 0..heads {
         let id = uint(&mut ids)?;
         let offset =
@@ -85,6 +89,7 @@ pub(crate) fn native_files(root: &Path, bundle: SpFreshBundle) -> VortexResult<(
             vortex_bail!("Invalid or duplicate SPFresh head ID");
         }
         seen[offset] = true;
+        head_rows.push(u32::try_from(id)?);
     }
     let (mut deletes, size) = reader(&root.join("deletes.bin"))?;
     if size != 12 + heads as u64
@@ -115,11 +120,7 @@ pub(crate) fn native_files(root: &Path, bundle: SpFreshBundle) -> VortexResult<(
             vortex_bail!("Invalid SPFresh graph ID");
         }
     }
-    validate_postings(root, bundle, heads, &mut seen)?;
-    if seen.iter().any(|present| !present) {
-        vortex_bail!("SPFresh native files do not cover all mapped IDs");
-    }
-    Ok(())
+    Ok(head_rows)
 }
 
 fn validate_tree(root: &Path, heads: i32) -> VortexResult<BTreeSet<i32>> {
@@ -183,12 +184,18 @@ fn validate_tree(root: &Path, heads: i32) -> VortexResult<BTreeSet<i32>> {
     Ok(duplicate_nodes)
 }
 
-fn validate_postings(
+/// Emit the native directory followed by the two adjacency tables used by filtered routing.
+pub(crate) fn routing(root: &Path, bundle: SpFreshBundle, max_bytes: u64) -> VortexResult<Vec<u8>> {
+    inspect_postings(root, bundle, Some(max_bytes))
+}
+
+fn inspect_postings(
     root: &Path,
     bundle: SpFreshBundle,
-    heads: i32,
-    seen: &mut [bool],
-) -> VortexResult<()> {
+    routing_limit: Option<u64>,
+) -> VortexResult<Vec<u8>> {
+    let head_rows = head_files(root, bundle)?;
+    let heads = i32::try_from(head_rows.len())?;
     let path = root.join("postings.bin");
     let (mut header, size) = reader(&path)?;
     if int(&mut header)? != heads
@@ -206,7 +213,17 @@ fn validate_postings(
     }
     let (mut data, _) = reader(&path)?;
     let stride = 4 + u64::from(bundle.dimension) * 4;
-    for _ in 0..heads {
+    let mut members = Vec::new();
+    let mut lists = Vec::with_capacity(head_rows.len());
+    // Directory, fixed trailer, row offsets, and one owner for each translated head.
+    let fixed_bytes = 32 + 16 * head_rows.len() as u64 + 8 * (u64::from(bundle.rows) + 1);
+    if routing_limit.is_some_and(|limit| fixed_bytes > limit) {
+        vortex_bail!("SPFresh routing exceeds native artifact byte limit");
+    }
+    let mut owner_counts = vec![0usize; bundle.rows as usize];
+    let mut member_count = 0u64;
+    let max_members = (size / stride).min(u64::from(u32::MAX));
+    for &head_row in &head_rows {
         let page = int(&mut header)?;
         let offset = u16::from_le_bytes(bytes(&mut header)?);
         let count = int(&mut header)?;
@@ -215,6 +232,7 @@ fn validate_postings(
             || header_pages.checked_add(page).is_none()
             || count < 0
             || offset >= 4096
+            || offset % 4 != 0
             || u32::from(pages) > bundle.posting_page_limit
             || u64::from(offset) + count as u64 * stride > u64::from(pages) * 4096
         {
@@ -224,13 +242,27 @@ fn validate_postings(
         if start + u64::from(pages) * 4096 > size {
             vortex_bail!("Truncated SPFresh postings");
         }
+        member_count += count as u64;
+        if routing_limit.is_some_and(|limit| member_count > (limit - fixed_bytes) / 8) {
+            vortex_bail!("SPFresh members and owners exceed native artifact byte limit");
+        }
+        if member_count > max_members {
+            vortex_bail!("SPFresh logical member count exceeds file bounds");
+        }
+        owner_counts[head_row as usize] += 1;
+        if routing_limit.is_some() {
+            lists.push((pages, members.len()..members.len() + count as usize));
+        }
         data.seek(SeekFrom::Start(start + u64::from(offset)))?;
         for _ in 0..count {
             let id = int(&mut data)?;
             if id < 0 || id as u32 >= bundle.rows {
                 vortex_bail!("Invalid SPFresh posting ID");
             }
-            seen[id as usize] = true;
+            if routing_limit.is_some() {
+                members.push(id as u32);
+            }
+            owner_counts[id as usize] += 1;
             for _ in 0..bundle.dimension {
                 if !f32::from_le_bytes(bytes(&mut data)?).is_finite() {
                     vortex_bail!("Non-finite SPFresh posting vector");
@@ -238,5 +270,56 @@ fn validate_postings(
             }
         }
     }
-    Ok(())
+    if owner_counts.contains(&0) {
+        vortex_bail!("SPFresh native files do not cover all mapped IDs");
+    }
+    if routing_limit.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut owner_offsets = Vec::with_capacity(owner_counts.len() + 1);
+    let mut total = 0usize;
+    for cursor in &mut owner_counts {
+        owner_offsets.push(total);
+        let count = *cursor;
+        *cursor = total;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| vortex_err!("SPFresh owner table overflow"))?;
+    }
+    owner_offsets.push(total);
+    let mut owners = vec![0u32; total];
+    for (head, (&head_row, (pages, range))) in head_rows.iter().zip(&lists).enumerate() {
+        for row in std::iter::once(&head_row).chain(&members[range.clone()]) {
+            let row = *row as usize;
+            let slot = owner_counts[row];
+            owner_counts[row] += 1;
+            owners[slot] = u32::try_from(head)?;
+            let preferred = owner_offsets[row];
+            if *pages < lists[owners[preferred] as usize].0 {
+                owners.swap(slot, preferred);
+            }
+        }
+    }
+    // The original 16 + 12 * heads prefix is readable by SPFresh's own directory parser.
+    let dir_len = 16 + 12 * head_rows.len();
+    let mut out = vec![0u8; dir_len];
+    header.rewind()?;
+    header.read_exact(&mut out)?;
+    out.extend_from_slice(b"VXROUTE1");
+    out.extend_from_slice(&size.to_le_bytes());
+    for row in members {
+        out.extend_from_slice(&row.to_le_bytes());
+    }
+    for offset in owner_offsets {
+        out.extend_from_slice(&u64::try_from(offset)?.to_le_bytes());
+    }
+    for head in owners {
+        out.extend_from_slice(&head.to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn native_files(root: &Path, bundle: SpFreshBundle) -> VortexResult<()> {
+    inspect_postings(root, bundle, None).map(drop)
 }

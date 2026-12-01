@@ -390,8 +390,9 @@ async fn build(
     let builder = provider
         .builder()
         .ok_or_else(|| vortex_err!("Backend has no initial builder"))?;
-    if !provider.supports_version(1) {
-        vortex_bail!("SQL initial construction requires backend format version 1");
+    let backend_version = builder.artifact_version(&options)?;
+    if !provider.supports_version(backend_version) {
+        vortex_bail!("Provider cannot open build format version {backend_version}");
     }
     let mut inventory = Vec::new();
     let mut dtype = None;
@@ -471,7 +472,7 @@ async fn build(
         name: indexed_fields.join(","),
         generation: generation.clone(),
         backend: backend.into(),
-        backend_version: 1,
+        backend_version,
         snapshot: snapshot.clone(),
         fields: indexed_fields.to_vec(),
         covered_files: snapshot.files.iter().map(|file| file.id).collect(),

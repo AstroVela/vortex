@@ -70,6 +70,10 @@ fn factory(_session: VortexSession, _scratch: &Path) -> VortexResult<Arc<dyn Ind
 
 #[async_trait]
 impl IndexBuilder for Provider {
+    fn artifact_version(&self, options: &[u8]) -> VortexResult<u32> {
+        Ok(if options == b"version-3" { 3 } else { 1 })
+    }
+
     async fn build(
         &self,
         request: IndexBuildRequest,
@@ -77,8 +81,11 @@ impl IndexBuilder for Provider {
         store: Arc<dyn IndexStore>,
     ) -> VortexResult<IndexMetadata> {
         let change_identity = request.backend_options.as_ref() == b"changed-identity";
-        if request.backend_options.as_ref() != b"{}" && !change_identity {
+        if !matches!(request.backend_options.as_ref(), b"{}" | b"version-3") && !change_identity {
             vortex_bail!("Invalid test backend build options");
+        }
+        if request.metadata.backend_version != self.artifact_version(&request.backend_options)? {
+            vortex_bail!("SQL requested the wrong build version");
         }
         let mut metadata = request.metadata;
         let mut stream = source.scan(&metadata.covered_files, &metadata.fields)?;
@@ -123,7 +130,7 @@ impl IndexProvider for Provider {
         BACKEND
     }
     fn supports_version(&self, version: u32) -> bool {
-        version == 1
+        matches!(version, 1 | 3)
     }
     fn builder(&self) -> Option<&dyn IndexBuilder> {
         Some(self)
@@ -137,6 +144,7 @@ impl IndexProvider for Provider {
             .map_err(|error| vortex_err!("{error}"))?;
         let mut flat_metadata = metadata.clone();
         flat_metadata.backend = FlatIndex::ID.into();
+        flat_metadata.backend_version = 1;
         flat_metadata.artifacts.clear();
         let flat = FlatIndex::try_new(
             flat_metadata,
@@ -331,7 +339,7 @@ fn test_sql_build_reopen_ranked_take_and_no_bind_side_effects() -> VortexResult<
         source(&conn, root.path(), "a.vortex", 0, 128)?,
         source(&conn, root.path(), "b.vortex", 128, 256)?,
     ];
-    let build = build_sql(root.path(), &files);
+    let build = build_sql(root.path(), &files).replace("'{}'", "'version-3'");
     conn.query(&format!("EXPLAIN {build}"))?;
     assert!(!root.path().join("index.json").exists());
     let built = conn.query(&build)?;

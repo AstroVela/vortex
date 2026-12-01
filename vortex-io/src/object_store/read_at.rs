@@ -39,6 +39,7 @@ pub struct ObjectStoreReadAt {
     allocator: HostAllocatorRef,
     concurrency: usize,
     coalesce_config: Option<CoalesceConfig>,
+    version: Option<(String, u64)>,
 }
 
 impl ObjectStoreReadAt {
@@ -63,7 +64,34 @@ impl ObjectStoreReadAt {
             allocator,
             concurrency: DEFAULT_CONCURRENCY,
             coalesce_config: Some(CoalesceConfig::object_storage()),
+            version: None,
         }
+    }
+
+    /// Bind reads to the immutable object version and length present in a sealed manifest.
+    ///
+    /// Supply the canonical URL of this store and object path from the same read view.
+    /// URI-keyed Vortex caches then distinguish buckets, endpoints and object versions.
+    pub fn with_version(
+        mut self,
+        mut object_url: url::Url,
+        version: String,
+        size: u64,
+    ) -> VortexResult<Self> {
+        vortex_ensure!(
+            !version.trim().is_empty() && version != "null",
+            "Expected an immutable object version"
+        );
+        vortex_ensure!(
+            object_url.query().is_none() && object_url.fragment().is_none(),
+            "Expected a canonical object URL without a query or fragment"
+        );
+        object_url
+            .query_pairs_mut()
+            .append_pair("versionId", &version);
+        self.uri = Arc::from(object_url.as_str());
+        self.version = Some((version, size));
+        Ok(self)
     }
 
     /// Set the concurrency for this source.
@@ -93,6 +121,9 @@ impl VortexReadAt for ObjectStoreReadAt {
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        if let Some((_, size)) = &self.version {
+            return futures::future::ready(Ok(*size)).boxed();
+        }
         let store = Arc::clone(&self.store);
         let path = self.path.clone();
         async move {
@@ -115,25 +146,42 @@ impl VortexReadAt for ObjectStoreReadAt {
         let path = self.path.clone();
         let handle = self.handle.clone();
         let allocator = Arc::clone(&self.allocator);
-        let range = offset..(offset + length as u64);
+        let version = self.version.clone();
 
         // Requires to deal with borrowed lifetimes
         let io_handle = handle.clone();
 
         handle
                 .spawn_io(async move {
+                    let end = offset.checked_add(u64::try_from(length)?)
+                        .ok_or_else(|| vortex_error::vortex_err!("Object range overflow"))?;
+                    let range = offset..end;
+                    if let Some((_, size)) = &version {
+                        vortex_ensure!(end <= *size, "Read exceeds sealed object length");
+                    }
                     let mut buffer = allocator.allocate(length, alignment)?;
+                    if length == 0 {
+                        return Ok(BufferHandle::new_host(buffer.freeze()));
+                    }
 
                     let response = store
                         .get_opts(
                             &path,
                             GetOptions {
                                 range: Some(GetRange::Bounded(range.clone())),
+                                version: version.as_ref().map(|(id, _)| id.clone()),
                                 ..Default::default()
                             },
                         )
                         .await?;
 
+                    if let Some((id, size)) = version {
+                        vortex_ensure!(
+                            response.meta.version.as_deref() == Some(id.as_str())
+                                && response.meta.size == size && response.range == range,
+                            "Object response does not match the pinned version, length and range"
+                        );
+                    }
                     let buffer = match response.payload {
                         #[cfg(not(target_arch = "wasm32"))]
                         GetResultPayload::File(file, _) => {
@@ -237,6 +285,35 @@ mod tests {
         fn abort(self: Box<Self>) {
             self.0.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn pinned_identity_bounds_and_missing_version() -> anyhow::Result<()> {
+        let executor = Arc::new(CountingExecutor::default()) as Arc<dyn Executor>;
+        let handle = Handle::new(Arc::downgrade(&executor));
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = ObjectPath::from("object.bin");
+        let object_url: url::Url = "s3://bucket/object.bin".parse()?;
+        let open =
+            |version: &str| {
+                ObjectStoreReadAt::new(Arc::clone(&store), path.clone(), handle.clone())
+                    .with_version(object_url.clone(), version.to_owned(), 4)
+            };
+        assert!(open("null").is_err());
+        assert!(open("").is_err());
+        let pinned = open("first")?;
+        assert_ne!(pinned.uri(), open("second")?.uri());
+        assert_eq!(pinned.size().await?, 4);
+        assert!(pinned.read_at(3, 2, Alignment::new(1)).await.is_err());
+        assert!(
+            pinned
+                .read_at(u64::MAX, 2, Alignment::new(1))
+                .await
+                .is_err()
+        );
+        assert!(pinned.read_at(0, 4, Alignment::new(1)).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

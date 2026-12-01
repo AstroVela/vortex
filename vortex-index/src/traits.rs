@@ -176,6 +176,17 @@ pub trait IndexStore: Send + Sync {
     /// This does not publish an index or commit a source snapshot.
     async fn write(&self, path: &str, data: Bytes) -> VortexResult<IndexArtifact>;
 
+    /// Open an immutable, version-pinned byte source if this generation stores the artifact
+    /// separately from its local files. The caller authenticates partial reads with the
+    /// sealed artifact's block manifest. An unavailable registered version is an error.
+    #[cfg(feature = "range-io")]
+    fn range_reader(
+        &self,
+        _artifact: &IndexArtifact,
+    ) -> VortexResult<Option<Arc<dyn vortex_io::VortexReadAt>>> {
+        Ok(None)
+    }
+
     /// Optional blocking file-path IO for native backends.
     ///
     /// Providers requiring paths must reject stores without this capability.
@@ -243,6 +254,12 @@ pub struct IndexBuildRequest {
 /// Optional initial-build capability. Incremental mutation is deliberately separate.
 #[async_trait]
 pub trait IndexBuilder: Send + Sync {
+    /// Artifact version this builder produces for the supplied backend configuration.
+    /// Single-format version-one builders can use the default.
+    fn artifact_version(&self, _backend_options: &[u8]) -> VortexResult<u32> {
+        Ok(1)
+    }
+
     /// Build durable artifacts from the pinned source and return complete artifact metadata.
     ///
     /// Validate metadata against the source before reading. A successful return is

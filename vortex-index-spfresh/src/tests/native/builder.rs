@@ -70,7 +70,7 @@ use crate::tests::metadata;
 
 fn config() -> SpFreshBuildOptions {
     SpFreshBuildOptions {
-        format_version: 1,
+        format_version: crate::SPFRESH_FORMAT_VERSION,
         dimension: 8,
         head_count: 64,
         posting_page_limit: 12,
@@ -150,7 +150,11 @@ async fn prepare_with_options(
         .await?;
     assert_eq!(
         metadata.artifacts.len(),
-        if build_options.rabitq.is_some() { 9 } else { 8 }
+        if build_options.rabitq.is_some() {
+            9
+        } else {
+            10
+        }
     );
     assert_eq!(fs::read_dir(root.join("scratch"))?.count(), 0);
     // Construction does not seal the store or make an index visible.
@@ -192,6 +196,7 @@ fn test_static_builder_file_roundtrip_recall_and_take() -> VortexResult<()> {
             .ok_or_else(|| vortex_err!("Vector capability"))?;
         let mut flat_metadata = metadata.clone();
         flat_metadata.backend = FlatIndex::ID.into();
+        flat_metadata.backend_version = 1;
         flat_metadata.artifacts.clear();
         let flat = FlatIndex::try_new(
             flat_metadata,

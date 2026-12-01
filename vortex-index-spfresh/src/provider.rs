@@ -42,6 +42,10 @@ use crate::bundle::validate_metadata;
 use crate::bundle::validate_rows;
 use crate::ffi::Native;
 use crate::ffi::RawIndex;
+use crate::posting_manifest::HASHES;
+use crate::posting_manifest::PostingManifest;
+use crate::posting_manifest::ROUTING;
+use crate::posting_manifest::VerifiedPostings;
 use crate::rabitq::QuantizedIndex;
 use crate::rabitq::RaBitQErrorBound;
 use crate::rabitq::SIDECAR;
@@ -141,12 +145,29 @@ impl IndexProvider for SpFreshProvider {
         store: Arc<dyn IndexStore>,
     ) -> VortexResult<Arc<dyn Index>> {
         validate_metadata(metadata)?;
-        validate_inventory(metadata, self.limits)?;
+        let raw = metadata.backend_version == SPFRESH_FORMAT_VERSION;
+        let posting = metadata
+            .artifacts
+            .iter()
+            .find(|entry| entry.path == "spfresh/native/postings.bin")
+            .ok_or_else(|| vortex_err!("Missing posting object"))?;
+        let external = if raw {
+            store.range_reader(posting)?
+        } else {
+            None
+        };
+        validate_inventory(metadata, self.limits, external.is_some())?;
+        let materialized = metadata
+            .artifacts
+            .iter()
+            .filter(|entry| external.is_none() || entry.path != posting.path)
+            .cloned()
+            .collect::<Vec<_>>();
         let local = store
             .as_local_files()
             .ok_or_else(|| vortex_err!("SPFresh requires a local-file store"))?;
         let lease = local.materialize(
-            &metadata.artifacts,
+            &materialized,
             &self.scratch_root,
             self.limits.max_materialized_bytes,
         )?;
@@ -173,14 +194,37 @@ impl IndexProvider for SpFreshProvider {
         let rows = validate::mapping(&lease.path().join(ROWS), bundle.rows)?;
         validate_rows(metadata, bundle, &rows)?;
         let root = lease.path().join("spfresh/native");
-        validate::native_files(&root, bundle)?;
-        let backend = if descriptor.rabitq.is_some() {
+        let backend = if raw {
+            validate::head_files(&root, bundle)?;
+            let routing = metadata
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.path == ROUTING)
+                .ok_or_else(|| vortex_err!("Missing sealed routing artifact"))?;
+            let manifest = PostingManifest::parse(
+                fs::read(lease.path().join(HASHES))?.into(),
+                posting,
+                routing,
+            )?;
+            let reader = if let Some(source) = external {
+                if source.size().await? != posting.size {
+                    vortex_bail!("Pinned posting object has a different length");
+                }
+                Arc::new(VerifiedPostings {
+                    source,
+                    manifest: Arc::new(manifest),
+                }) as Arc<dyn vortex_io::VortexReadAt>
+            } else {
+                // LocalArtifactLease has already verified the entire private copy.
+                RawIndex::local_postings(&root)?
+            };
+            SearchBackend::Raw(RawIndex::open_routed(&root, bundle, reader, posting.size)?)
+        } else {
+            validate::native_files(&root, bundle)?;
             SearchBackend::RaBitQ {
                 heads: Native::open(&root, bundle)?,
                 index: QuantizedIndex::open(&root, &lease.path().join(SIDECAR), bundle)?,
             }
-        } else {
-            SearchBackend::Raw(RawIndex::open(&root, bundle)?)
         };
         let dimension = NonZeroUsize::new(bundle.dimension as usize)
             .ok_or_else(|| vortex_err!("Zero SPFresh dimension"))?;
@@ -199,7 +243,11 @@ impl IndexProvider for SpFreshProvider {
     }
 }
 
-fn validate_inventory(metadata: &IndexMetadata, limits: SpFreshLimits) -> VortexResult<()> {
+fn validate_inventory(
+    metadata: &IndexMetadata,
+    limits: SpFreshLimits,
+    external_postings: bool,
+) -> VortexResult<()> {
     let mut expected = NATIVE_FILES
         .iter()
         .map(|name| format!("spfresh/native/{name}"))
@@ -207,6 +255,8 @@ fn validate_inventory(metadata: &IndexMetadata, limits: SpFreshLimits) -> Vortex
     expected.extend([DESCRIPTOR.to_owned(), ROWS.to_owned()]);
     if metadata.backend_version == SPFRESH_RABITQ_FORMAT_VERSION {
         expected.push(SIDECAR.to_owned());
+    } else {
+        expected.extend([HASHES.to_owned(), ROUTING.to_owned()]);
     }
     expected.sort_unstable();
     let mut actual = metadata
@@ -220,6 +270,10 @@ fn validate_inventory(metadata: &IndexMetadata, limits: SpFreshLimits) -> Vortex
     }
     let mut total = 0u64;
     for artifact in &metadata.artifacts {
+        if external_postings && artifact.path == "spfresh/native/postings.bin" && artifact.size != 0
+        {
+            continue;
+        }
         total = total
             .checked_add(artifact.size)
             .ok_or_else(|| vortex_err!("Artifact size overflow"))?;

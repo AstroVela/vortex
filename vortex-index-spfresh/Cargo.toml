@@ -15,9 +15,11 @@ publish = false
 
 [features]
 default = []
-native = ["dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:tokio", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
+native = ["vortex-index/range-io", "dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:tokio", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
 
 [dependencies]
+base16ct.workspace = true
+ring.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 async-trait.workspace = true
@@ -41,6 +43,8 @@ cc = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+object_store = { workspace = true, features = ["aws"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 parking_lot.workspace = true
 divan.workspace = true
 vortex-fts = { path = "../vortex-fts" }
@@ -52,7 +56,7 @@ vortex-array = { workspace = true, features = ["_test-harness"] }
 vortex-edition.workspace = true
 vortex-file.workspace = true
 vortex-index = { workspace = true, features = ["file", "local-store"] }
-vortex-io.workspace = true
+vortex-io = { workspace = true, features = ["object_store", "tokio"] }
 vortex-layout.workspace = true
 vortex-session.workspace = true
 

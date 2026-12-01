@@ -110,7 +110,7 @@ fn raw_fixture(root: &Path) -> VortexResult<(RawIndex, Vec<f32>)> {
         posting_page_limit: 4,
     };
     let options = SpFreshBuildOptions {
-        format_version: 1,
+        format_version: crate::SPFRESH_FORMAT_VERSION,
         dimension: 8,
         head_count: 32,
         posting_page_limit: 4,
