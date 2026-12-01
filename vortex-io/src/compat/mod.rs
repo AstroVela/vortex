@@ -80,6 +80,13 @@ impl<T> Compat<T> {
         Self { inner: Some(inner) }
     }
 
+    // Some readers submit work as soon as their method is called, before the first poll.
+    fn new_in_runtime(create: impl FnOnce() -> T) -> Self {
+        let handle = runtime_handle();
+        let _guard = handle.enter();
+        Self::new(create())
+    }
+
     #[inline]
     fn inner(&self) -> &T {
         self.inner

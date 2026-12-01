@@ -187,6 +187,85 @@ struct GatedReadAt {
     issued: AtomicUsize,
 }
 
+struct EagerTokioReader(ByteBuffer);
+
+fn submit_read<T: Send + 'static>(
+    read: impl Future<Output = VortexResult<T>> + Send + 'static,
+) -> BoxFuture<'static, VortexResult<T>> {
+    let task = tokio::spawn(read);
+    async move { task.await.map_err(|e| vortex_err!("{e}"))? }.boxed()
+}
+
+impl VortexReadAt for EagerTokioReader {
+    fn concurrency(&self) -> usize {
+        1
+    }
+
+    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        submit_read(self.0.size())
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        submit_read(self.0.read_at(offset, length, alignment))
+    }
+
+    fn read_many(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        let bytes = self.0.clone();
+        submit_read(async move { bytes.read_many(ranges, alignment, max_concurrency).await })
+    }
+
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        let bytes = self.0.clone();
+        submit_read(async move {
+            bytes
+                .read_many_at_size(ranges, alignment, max_concurrency, expected_size)
+                .await
+        })
+    }
+}
+
+#[test]
+fn compat_creates_tokio_reads_from_a_non_tokio_executor() -> VortexResult<()> {
+    futures::executor::block_on(async {
+        let reader = Compat::new(EagerTokioReader(ByteBuffer::from(TEST_DATA.to_vec())));
+        let alignment = Alignment::none();
+        let (offset, length) = (TEST_OFFSET, TEST_LEN);
+        let range = vec![(offset, length)];
+        let expected_size = TEST_DATA.len() as u64;
+        let plain = reader.read_many(range.clone(), alignment, 1).await?;
+        let checked = reader
+            .read_many_at_size(range, alignment, 1, expected_size)
+            .await?;
+        let single = reader.read_at(offset, length, alignment).await?;
+        assert_eq!(reader.size().await?, expected_size);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(checked.len(), 1);
+        for bytes in plain.into_iter().chain(checked).chain([single]) {
+            assert_eq!(
+                bytes.try_into_host()?.await?.as_slice(),
+                &TEST_DATA[offset as usize..offset as usize + length]
+            );
+        }
+        Ok(())
+    })
+}
+
 impl VortexReadAt for GatedReadAt {
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         std::future::pending().boxed()
