@@ -2,23 +2,24 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #pragma once
 
-#include <cstddef>
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <memory>
 #include <stdexcept>
-#include <sys/mman.h>
+#include <system_error>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include "inc/Helper/DiskIO.h"
 
 namespace vortex_spfresh {
 
-// The factory's private, closed generation must remain immutable for this reader's lifetime.
+// One descriptor pins the posting file of the handle's immutable generation.
 class PostingFileIO : public SPTAG::Helper::DiskIO {
 public:
     PostingFileIO() = default;
@@ -40,88 +41,119 @@ public:
             return false;
         }
         struct stat info {};
-        const bool valid = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 &&
-                           uint64_t(info.st_size) <= uint64_t(std::numeric_limits<ptrdiff_t>::max());
-        if (!valid) {
-            ::close(fd);
-            return false;
-        }
-        const auto size = static_cast<size_t>(info.st_size);
-        void *mapping = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (mapping == MAP_FAILED) {
+        if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) {
             ::close(fd);
             return false;
         }
         fd_ = fd;
-        mapping_ = mapping;
-        size_ = size;
+        size_ = static_cast<uint64_t>(info.st_size);
         return true;
     }
 
-    const char *ReadBinaryView(uint64_t size, uint64_t offset) override {
-        if (!mapping_ || offset > size_ || size > size_ - offset) {
-            throw std::runtime_error("Posting view exceeds mapped file extent");
+    uint64_t ReadBinary(uint64_t size, char *buffer, uint64_t offset = UINT64_MAX) override {
+        check_range(offset, size, buffer);
+        uint64_t done = 0;
+        while (done < size) {
+            const size_t len = std::min<uint64_t>(size - done, std::numeric_limits<ssize_t>::max());
+            const auto n = ::pread(fd_, buffer + done, len, static_cast<off_t>(offset + done));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::system_error(errno, std::generic_category(), "Cannot read posting range");
+            }
+            if (n == 0) {
+                throw std::runtime_error("Short read of posting range");
+            }
+            done += static_cast<uint64_t>(n);
         }
-        // Catch sequential truncation before dereferencing the map. Concurrent mutation
-        // still violates the private generation's immutability contract.
-        struct stat info {};
-        if (::fstat(fd_, &info) != 0 || info.st_size < 0 || uint64_t(info.st_size) != size_) {
-            throw std::runtime_error("Posting file size changed after open");
-        }
-        return static_cast<const char *>(mapping_) + offset;
+        return done;
     }
 
-    uint64_t ReadBinary(uint64_t size, char *buffer, uint64_t offset = UINT64_MAX) override {
-        if (offset == UINT64_MAX) {
-            throw std::runtime_error("Posting reads require an explicit offset");
+    bool BatchReadFile(SPTAG::Helper::AsyncReadRequest *requests, uint32_t count) override {
+        struct stat info {};
+        if (fd_ < 0 || ::fstat(fd_, &info) != 0 || info.st_size < 0 ||
+            static_cast<uint64_t>(info.st_size) != size_) {
+            throw std::runtime_error("Posting file size changed or reader is closed");
         }
-        const char *view = PostingFileIO::ReadBinaryView(size, offset);
-        std::memcpy(buffer, view, size);
-        return size;
+        if (count && !requests) {
+            throw std::runtime_error("Missing posting requests");
+        }
+        std::vector<const SPTAG::Helper::AsyncReadRequest *> ordered;
+        ordered.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &r = requests[i];
+            check_range(r.m_offset, r.m_readSize, r.m_buffer);
+            if (r.m_readSize) {
+                ordered.push_back(&r);
+            }
+        }
+        std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->m_offset < b->m_offset; });
+
+        // Sorting changes IO order only. Each request still names its own scoring buffer.
+        constexpr uint64_t max_merged_bytes = 1 << 20;
+        std::vector<char> scratch;
+        for (size_t i = 0; i < ordered.size();) {
+            const auto &first = *ordered[i];
+            const uint64_t start = first.m_offset;
+            uint64_t end = start + first.m_readSize;
+            size_t next = i + 1;
+            while (next < ordered.size() && ordered[next]->m_offset <= end) {
+                const auto &r = *ordered[next];
+                const uint64_t union_end = std::max(end, r.m_offset + r.m_readSize);
+                if (union_end - start > max_merged_bytes) {
+                    break;
+                }
+                end = union_end;
+                ++next;
+            }
+            if (next == i + 1) {
+                ReadBinary(first.m_readSize, first.m_buffer, start);
+            } else {
+                scratch.resize(static_cast<size_t>(end - start));
+                ReadBinary(scratch.size(), scratch.data(), start);
+                for (size_t j = i; j < next; ++j) {
+                    const auto &r = *ordered[j];
+                    std::memcpy(r.m_buffer, scratch.data() + (r.m_offset - start), r.m_readSize);
+                }
+            }
+            i = next;
+        }
+        return true;
     }
 
     uint64_t WriteBinary(uint64_t, const char *, uint64_t = UINT64_MAX) override {
-        throw std::runtime_error("Posting views are read-only");
+        throw std::runtime_error("Posting files are read-only");
     }
 
     uint64_t ReadString(uint64_t &, std::unique_ptr<char[]> &, char = '\n', uint64_t = UINT64_MAX) override {
-        throw std::runtime_error("Posting views only support binary reads");
+        throw std::runtime_error("Posting files only support binary reads");
     }
 
     uint64_t WriteString(const char *, uint64_t = UINT64_MAX) override {
-        throw std::runtime_error("Posting views are read-only");
+        throw std::runtime_error("Posting files are read-only");
     }
 
     uint64_t TellP() override {
-        throw std::runtime_error("Posting views have no stream position");
+        throw std::runtime_error("Posting reads require an explicit offset");
     }
 
     void ShutDown() override {
-        if (mapping_) {
-            ::munmap(mapping_, size_);
-            mapping_ = nullptr;
-            size_ = 0;
-        }
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
+            size_ = 0;
         }
     }
 
 private:
-    void *mapping_ = nullptr;
-    size_t size_ = 0;
+    void check_range(uint64_t offset, uint64_t size, const char *buffer) const {
+        if (fd_ < 0 || offset > size_ || size > size_ - offset || (size && !buffer)) {
+            throw std::runtime_error("Invalid posting read range");
+        }
+    }
+
+    uint64_t size_ = 0;
     int fd_ = -1;
 };
-
-inline bool posting_views_enabled() {
-    const char *value = std::getenv("VORTEX_SPFRESH_POSTING_VIEW");
-    if (!value || std::strcmp(value, "1") == 0) {
-        return true;
-    }
-    if (std::strcmp(value, "0") == 0) {
-        return false;
-    }
-    throw std::runtime_error("VORTEX_SPFRESH_POSTING_VIEW must be 0 or 1");
-}
 } // namespace vortex_spfresh

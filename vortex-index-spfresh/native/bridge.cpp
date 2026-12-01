@@ -30,12 +30,9 @@ struct PostingReaderFactory {
     PostingReaderFactory(const PostingReaderFactory &) = delete;
     PostingReaderFactory &operator=(const PostingReaderFactory &) = delete;
     PostingReaderFactory() : previous(SPTAG::SPANN::f_createAsyncIO) {
-        if (vortex_spfresh::posting_views_enabled()) {
-            SPTAG::SPANN::f_createAsyncIO = [] {
-                return std::shared_ptr<SPTAG::Helper::DiskIO>(
-                    std::make_shared<vortex_spfresh::PostingFileIO>());
-            };
-        }
+        SPTAG::SPANN::f_createAsyncIO = [] {
+            return std::make_shared<vortex_spfresh::PostingFileIO>();
+        };
     }
     ~PostingReaderFactory() {
         SPTAG::SPANN::f_createAsyncIO = std::move(previous);

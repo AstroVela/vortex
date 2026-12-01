@@ -109,7 +109,7 @@ index 915205a..0f02ef0 100644
 \ No newline at end of file
 +#endif // _SPTAG_COMMON_DATASET_H_
 diff --git a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
-index 345107a..71c74f9 100644
+index 345107a..6f4e5f1 100644
 --- a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 @@ -83,6 +83,39 @@ namespace SPTAG
@@ -162,7 +162,65 @@ index 345107a..71c74f9 100644
              (this->*m_parseEncoding)(p_index, listInfo, (ValueType*)(p_postingListFullData + offsetVector));\
              auto distance2leaf = p_index->ComputeDistance(queryResults.GetQuantizedTarget(), p_postingListFullData + offsetVector); \
              queryResults.AddPoint(vectorID, distance2leaf); \
-@@ -232,7 +267,7 @@ namespace SPTAG
+@@ -205,21 +240,57 @@ namespace SPTAG
+                 int unprocessed = 0;
+ #endif
+ 
++#ifdef SPTAG_STATIC_ONLY
++                if (m_indexFiles.size() != 1 || m_enableDataCompression || m_enablePostingListRearrange) {
++                    throw std::runtime_error("Unsupported static posting layout");
++                }
++                if (p_exWorkSpace->m_postingIDs.size() > p_exWorkSpace->m_pageBuffers.size() ||
++                    p_exWorkSpace->m_postingIDs.size() > p_exWorkSpace->m_diskRequests.size()) {
++                    throw std::runtime_error("Posting plan exceeds workspace capacity");
++                }
++                for (uint32_t pi = 0; pi < postingListCount; ++pi) {
++                    const auto id = p_exWorkSpace->m_postingIDs[pi];
++                    if (id < 0 || static_cast<size_t>(id) >= m_listInfos.size()) {
++                        throw std::runtime_error("Invalid posting ID");
++                    }
++                    const auto& list = m_listInfos[id];
++                    const size_t bytes = static_cast<size_t>(list.listPageCount) << PageSizeEx;
++                    auto& page = p_exWorkSpace->m_pageBuffers[pi];
++                    if (bytes > page.GetPageSize() || m_vectorInfoSize <= 0 || list.listEleCount < 0 ||
++                        list.pageOffset >= PageSize || list.pageOffset > bytes || list.pageOffset % alignof(ValueType) != 0 ||
++                        static_cast<size_t>(list.listEleCount) > (bytes - list.pageOffset) / m_vectorInfoSize) {
++                        throw std::runtime_error("Invalid static posting extent");
++                    }
++                    auto& request = p_exWorkSpace->m_diskRequests[pi];
++                    request.m_offset = list.listOffset;
++                    request.m_readSize = bytes;
++                    request.m_buffer = reinterpret_cast<char*>(page.GetBuffer());
++                }
++                if (postingListCount && !m_indexFiles.front()->BatchReadFile(
++                        p_exWorkSpace->m_diskRequests.data(), postingListCount)) {
++                    throw std::runtime_error("Static posting batch read failed");
++                }
++#endif
++
+                 for (uint32_t pi = 0; pi < postingListCount; ++pi)
+                 {
+                     auto curPostingID = p_exWorkSpace->m_postingIDs[pi];
+                     ListInfo* listInfo = &(m_listInfos[curPostingID]);
++#ifndef SPTAG_STATIC_ONLY
+                     int fileid = m_oneContext? 0: curPostingID / m_listPerFile;
+ 
+ #ifndef BATCH_READ
+                     Helper::DiskIO* indexFile = m_indexFiles[fileid].get();
++#endif
+ #endif
+ 
+                     diskRead += listInfo->listPageCount;
+                     diskIO += 1;
+                     listElements += listInfo->listEleCount;
+ 
++#ifndef SPTAG_STATIC_ONLY
+                     size_t totalBytes = (static_cast<size_t>(listInfo->listPageCount) << PageSizeEx);
++#endif
+                     char* buffer = (char*)((p_exWorkSpace->m_pageBuffers[pi]).GetBuffer());
+ 
+ #ifdef ASYNC_READ       
+@@ -232,7 +303,7 @@ namespace SPTAG
                      request.m_success = false;
  
  #ifdef BATCH_READ // async batch read
@@ -171,44 +229,21 @@ index 345107a..71c74f9 100644
                      {
                          char* buffer = request.m_buffer;
                          ListInfo* listInfo = (ListInfo*)(request.m_payload);
-@@ -260,6 +295,36 @@ namespace SPTAG
+@@ -260,11 +331,13 @@ namespace SPTAG
                      }
  #endif
  #else // sync read
-+#ifdef SPTAG_STATIC_ONLY
-+                    if (!m_enableDataCompression && !m_enableDeltaEncoding && !m_enablePostingListRearrange && truth == nullptr) {
-+                        const char* view = indexFile->ReadBinaryView(totalBytes, listInfo->listOffset);
-+                        if (view != nullptr) {
-+                            if (m_vectorInfoSize <= 0 || listInfo->listEleCount < 0 ||
-+                                listInfo->pageOffset > totalBytes ||
-+                                static_cast<uint64_t>(listInfo->listEleCount) >
-+                                    (totalBytes - listInfo->pageOffset) / m_vectorInfoSize ||
-+                                listInfo->pageOffset % alignof(ValueType) != 0) {
-+                                throw std::runtime_error("Invalid borrowed posting extent");
-+                            }
-+                            const char* data = view + listInfo->pageOffset;
-+                            for (int i = 0; i < listInfo->listEleCount; ++i) {
-+                                uint64_t offsetVectorID, offsetVector;
-+                                (this->*m_parsePosting)(offsetVectorID, offsetVector, i, listInfo->listEleCount);
-+                                int vectorID;
-+                                memcpy(&vectorID, data + offsetVectorID, sizeof(vectorID));
-+                                if (!p_exWorkSpace->Allows(vectorID)) continue;
-+                                if (p_exWorkSpace->m_deduper.CheckAndSet(vectorID)) continue;
-+                                if (p_stats) ++p_stats->m_exCheck;
-+                                auto distance = p_index->ComputeDistance(queryResults.GetQuantizedTarget(), data + offsetVector);
-+                                queryResults.AddPoint(vectorID, distance);
-+                            }
-+                            continue;
-+                        }
-+                    }
-+                    if (totalBytes > p_exWorkSpace->m_pageBuffers[pi].GetPageSize()) {
-+                        throw std::runtime_error("Posting exceeds copying buffer capacity");
-+                    }
-+#endif
++#ifndef SPTAG_STATIC_ONLY
                      auto numRead = indexFile->ReadBinary(totalBytes, buffer, listInfo->listOffset);
                      if (numRead != totalBytes) {
                          LOG(Helper::LogLevel::LL_Error, "File %s read bytes, expected: %zu, acutal: %llu.\n", m_extraFullGraphFile.c_str(), totalBytes, numRead);
-@@ -559,17 +624,16 @@ namespace SPTAG
+                         throw std::runtime_error("File read mismatch");
+                     }
++#endif
+                     // decompress posting list
+                     char* p_postingListFullData = buffer + listInfo->pageOffset;
+                     if (m_enableDataCompression)
+@@ -559,17 +632,16 @@ namespace SPTAG
                      }
                  }
  
@@ -231,7 +266,7 @@ index 345107a..71c74f9 100644
                      }
                      postingListSize[i] = postingSizeLimit;
                  }
-@@ -748,6 +812,165 @@ namespace SPTAG
+@@ -748,6 +820,165 @@ namespace SPTAG
                  return m_listInfos[postingID].listEleCount != 0;
              }
  
@@ -397,7 +432,7 @@ index 345107a..71c74f9 100644
          private:
              struct ListInfo
              {
-@@ -760,6 +983,10 @@ namespace SPTAG
+@@ -760,6 +991,10 @@ namespace SPTAG
                  std::uint64_t listOffset = 0;
  
                  std::uint16_t pageOffset = 0;
@@ -408,7 +443,19 @@ index 345107a..71c74f9 100644
              };
  
              int LoadingHeadInfo(const std::string& p_file, int p_postingPageLimit, std::vector<ListInfo>& m_listInfos)
-@@ -1315,6 +1542,12 @@ namespace SPTAG
+@@ -835,7 +1070,10 @@ namespace SPTAG
+                         LOG(Helper::LogLevel::LL_Error, "Failed to read head info file!\n");
+                         throw std::runtime_error("Failed read file in LoadingHeadInfo");
+                     }
+-                    listInfo->listOffset = (static_cast<uint64_t>(m_listPageOffset + pageNum) << PageSizeEx);
++                    if (m_listPageOffset < 0 || pageNum < 0) {
++                        throw std::runtime_error("Invalid posting page number");
++                    }
++                    listInfo->listOffset = (static_cast<uint64_t>(m_listPageOffset) + static_cast<uint64_t>(pageNum)) << PageSizeEx;
+                     if (!m_enableDataCompression)
+                     {
+                         listInfo->listTotalBytes = listInfo->listEleCount * m_vectorInfoSize;
+@@ -1315,6 +1553,12 @@ namespace SPTAG
              std::string m_extraFullGraphFile;
  
              std::vector<ListInfo> m_listInfos;
@@ -493,7 +540,7 @@ index be9c5cd..399cb2b 100644
  #ifdef _MSC_VER
  #include <tchar.h>
 diff --git a/AnnService/inc/Helper/DiskIO.h b/AnnService/inc/Helper/DiskIO.h
-index b583d38..f98ead6 100644
+index b583d38..15fd23e 100644
 --- a/AnnService/inc/Helper/DiskIO.h
 +++ b/AnnService/inc/Helper/DiskIO.h
 @@ -8,6 +8,7 @@
@@ -504,19 +551,6 @@ index b583d38..f98ead6 100644
  
  namespace SPTAG
  {
-@@ -58,6 +59,12 @@ namespace SPTAG
- 
-             virtual std::uint64_t ReadBinary(std::uint64_t readSize, char* buffer, std::uint64_t offset = UINT64_MAX) = 0;
- 
-+#ifdef SPTAG_STATIC_ONLY
-+            // Borrowed bytes remain immutable and valid until shutdown or destruction.
-+            // Readers without a view keep the checked copying path.
-+            virtual const char* ReadBinaryView(std::uint64_t readSize, std::uint64_t offset) { return nullptr; }
-+#endif
-+
-             virtual std::uint64_t WriteBinary(std::uint64_t writeSize, const char* buffer, std::uint64_t offset = UINT64_MAX) = 0;
- 
-             virtual std::uint64_t ReadString(std::uint64_t& readSize, std::unique_ptr<char[]>& buffer, char delim = '\n', std::uint64_t offset = UINT64_MAX) = 0;
 diff --git a/AnnService/inc/Helper/Logging.h b/AnnService/inc/Helper/Logging.h
 index 38143e9..9a4d8d4 100644
 --- a/AnnService/inc/Helper/Logging.h

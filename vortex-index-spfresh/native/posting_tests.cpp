@@ -98,62 +98,15 @@ void test_posting_cut_preserves_coverage() {
             "Posting cut accepted a capacity that would drop a sole replica");
 }
 
-void test_reader(const std::filesystem::path &root) {
-    const auto path = root / "bytes.bin";
-    const auto next = root / "next.bin";
-    const std::string bytes("posting\0bytes\n", 14);
-    write_bytes(path, bytes);
-    write_bytes(next, "next");
-    vortex_spfresh::PostingFileIO reader;
-    require(reader.Initialize(path.c_str(), std::ios::binary | std::ios::in), "Cannot map test file");
-    const char *view = reader.ReadBinaryView(bytes.size(), 0);
-    require(std::string(view, bytes.size()) == bytes, "Mapped bytes changed");
-    require(reader.ReadBinaryView(4, 2) == view + 2, "View copied bytes instead of borrowing");
-    require(reader.ReadBinaryView(0, bytes.size()) == view + bytes.size(), "Empty boundary view failed");
-    for (const auto [size, offset] : std::array<std::pair<uint64_t, uint64_t>, 4> {
-             {{1, bytes.size()}, {0, bytes.size() + 1}, {UINT64_MAX, 1}, {1, UINT64_MAX}}}) {
-        rejects([&] { reader.ReadBinaryView(size, offset); }, "Out-of-bounds view was accepted");
-    }
-    std::array<char, 4> copy {};
-    require(reader.ReadBinary(copy.size(), copy.data(), 2) == copy.size() &&
-                std::string(copy.data(), copy.size()) == bytes.substr(2, 4),
-            "Copying fallback differs from borrowed bytes");
-    rejects([&] { reader.ReadBinary(1, copy.data(), bytes.size()); }, "Copying read exceeded file");
-    rejects([&] { reader.ReadBinary(1, copy.data()); }, "Implicit stream position was accepted");
-    rejects([&] { reader.WriteBinary(1, "x", 0); }, "Read-only mapping accepted writes");
-    std::filesystem::remove(path);
-    write_bytes(path, "replacement");
-    require(std::string(view, bytes.size()) == bytes, "Path replacement invalidated an owned view");
-    require(reader.ReadBinary(copy.size(), copy.data(), 2) == copy.size() &&
-                std::string(copy.data(), copy.size()) == bytes.substr(2, 4),
-            "Copying fallback reopened a replaced path");
-    reader.ShutDown();
-    reader.ShutDown();
-    rejects([&] { reader.ReadBinaryView(1, 0); }, "Closed reader returned a view");
-    require(reader.Initialize(next.c_str(), std::ios::binary | std::ios::in) &&
-                std::string(reader.ReadBinaryView(4, 0), 4) == "next",
-            "Reader could not be reinitialized");
-    require(::truncate(next.c_str(), 0) == 0, "Cannot truncate test file");
-    rejects([&] { reader.ReadBinaryView(4, 0); }, "Truncated mapping returned a view");
-    rejects([&] { reader.ReadBinary(4, copy.data(), 0); }, "Truncated copying fallback was accepted");
-    write_bytes(next, "next");
-    write_bytes(root / "empty", "");
-    std::filesystem::create_symlink(next, root / "symlink");
-    require(::mkfifo((root / "fifo").c_str(), 0600) == 0, "Cannot create test FIFO");
-    for (const char *name : {"empty", "symlink", "fifo", "absent"}) {
-        require(!reader.Initialize((root / name).c_str(), std::ios::binary | std::ios::in),
-                "Invalid posting file was accepted");
-        rejects([&] { reader.ReadBinaryView(1, 0); }, "Failed initialization retained a stale map");
-    }
-    require(!reader.Initialize(root.c_str(), std::ios::binary | std::ios::in), "Directory was mapped");
-    require(!reader.Initialize(next.c_str(), std::ios::binary | std::ios::out), "Write mode was accepted");
-}
+using Range = std::pair<uint64_t, uint64_t>; // (offset, length)
+using Request = SPTAG::Helper::AsyncReadRequest;
 
 struct Counters {
-    uint64_t views = 0;
-    uint64_t copies = 0;
-    uint64_t max_view_bytes = 0;
+    std::vector<Range> logical;
+    std::vector<Range> physical;
+    unsigned batches = 0;
     int live = 0;
+    bool fail_batch = false;
 };
 
 class CountingReader : public vortex_spfresh::PostingFileIO {
@@ -164,18 +117,119 @@ public:
     ~CountingReader() override {
         --counters_->live;
     }
-    const char *ReadBinaryView(uint64_t size, uint64_t offset) override {
-        ++counters_->views;
-        counters_->max_view_bytes = std::max(counters_->max_view_bytes, size);
-        return PostingFileIO::ReadBinaryView(size, offset);
+    bool BatchReadFile(Request *requests, uint32_t count) override {
+        ++counters_->batches;
+        for (uint32_t i = 0; i < count; ++i) {
+            counters_->logical.emplace_back(requests[i].m_offset, requests[i].m_readSize);
+        }
+        return !counters_->fail_batch && PostingFileIO::BatchReadFile(requests, count);
     }
     uint64_t ReadBinary(uint64_t size, char *buffer, uint64_t offset = UINT64_MAX) override {
-        ++counters_->copies;
+        counters_->physical.emplace_back(offset, size);
         return PostingFileIO::ReadBinary(size, buffer, offset);
     }
 
 private:
     std::shared_ptr<Counters> counters_;
+};
+
+Request request(uint64_t offset, uint64_t size, char *destination) {
+    Request r;
+    r.m_offset = offset;
+    r.m_readSize = size;
+    r.m_buffer = destination;
+    return r;
+}
+
+void test_reader(const std::filesystem::path &root) {
+    const auto path = root / "bytes.bin";
+    const auto next = root / "next.bin";
+    const std::string bytes("posting\0bytes\n", 14);
+    write_bytes(path, bytes);
+    write_bytes(next, "next");
+    auto counters = std::make_shared<Counters>();
+    CountingReader reader(counters);
+    require(reader.Initialize(path.c_str(), std::ios::binary | std::ios::in), "Cannot open test file");
+
+    std::array<std::array<char, 4>, 6> out {};
+    std::array<Request, 7> requests {
+        request(10, 4, out[0].data()), request(2, 4, out[1].data()), request(0, 4, out[2].data()),
+        request(4, 2, out[3].data()), request(6, 2, out[4].data()), request(2, 4, out[5].data()),
+        request(bytes.size(), 0, nullptr)};
+    require(reader.BatchReadFile(requests.data(), requests.size()), "Posting batch failed");
+    require(counters->physical == std::vector<Range>{{0, 8}, {10, 4}},
+            "Shared and adjacent ranges must coalesce without reading the gap");
+    for (size_t i = 0; i < out.size(); ++i) {
+        const auto &r = requests[i];
+        require(std::string(out[i].data(), r.m_readSize) == bytes.substr(r.m_offset, r.m_readSize),
+                "Physical IO order changed a logical result");
+    }
+    counters->physical.clear();
+    require(reader.BatchReadFile(nullptr, 0), "Empty batch failed");
+    for (const auto [offset, size] : std::array<Range, 4>{
+             {{bytes.size(), 1}, {bytes.size() + 1, 0}, {1, UINT64_MAX}, {UINT64_MAX, 1}}}) {
+        std::array<Request, 2> bad {requests.front(), request(offset, size, out[0].data())};
+        rejects([&] { reader.BatchReadFile(bad.data(), bad.size()); }, "Invalid batch range was accepted");
+    }
+    require(counters->physical.empty(), "A batch with a bad extent started reading");
+    rejects([&] { reader.ReadBinary(1, nullptr, 0); }, "Read accepted a missing buffer");
+    rejects([&] { reader.ReadBinary(1, out[0].data()); }, "Implicit stream position was accepted");
+    rejects([&] { reader.WriteBinary(1, "x", 0); }, "Read-only file accepted writes");
+
+    std::filesystem::remove(path);
+    write_bytes(path, "replacement");
+    require(reader.ReadBinary(4, out[0].data(), 2) == 4 && std::string(out[0].data(), 4) == bytes.substr(2, 4),
+            "Posting read reopened a replaced path");
+    reader.ShutDown();
+    reader.ShutDown();
+    rejects([&] { reader.ReadBinary(1, out[0].data(), 0); }, "Closed reader accepted a read");
+    require(reader.Initialize(next.c_str(), std::ios::binary | std::ios::in), "Reader failed to reopen");
+    require(::truncate(next.c_str(), 2) == 0, "Cannot truncate test file");
+    rejects([&] { reader.ReadBinary(4, out[0].data(), 0); }, "Short read was accepted");
+    auto prefix = request(0, 2, out[0].data());
+    rejects([&] { reader.BatchReadFile(&prefix, 1); }, "Batch accepted a truncated file");
+    write_bytes(next, "next");
+    write_bytes(root / "empty", "");
+    std::filesystem::create_symlink(next, root / "symlink");
+    require(::mkfifo((root / "fifo").c_str(), 0600) == 0, "Cannot create test FIFO");
+    for (const char *name : {"empty", "symlink", "fifo", "absent"}) {
+        require(!reader.Initialize((root / name).c_str(), std::ios::binary | std::ios::in),
+                "Invalid posting file was accepted");
+        rejects([&] { reader.ReadBinary(1, out[0].data(), 0); }, "Failed open retained a stale descriptor");
+    }
+    require(!reader.Initialize(root.c_str(), std::ios::binary | std::ios::in), "Directory was accepted");
+    require(!reader.Initialize(next.c_str(), std::ios::binary | std::ios::out), "Write mode was accepted");
+
+    constexpr size_t limit = 1 << 20;
+    const auto large = root / "large";
+    write_bytes(large, std::string(limit + 2, 'x'));
+    require(reader.Initialize(large.c_str(), std::ios::binary | std::ios::in), "Cannot open large file");
+    std::vector<char> body(limit + 1);
+    std::array<Request, 3> bounded {request(1, limit - 1, body.data()), request(limit, 1, out[0].data()),
+                                    request(limit + 1, 1, out[1].data())};
+    counters->physical.clear();
+    require(reader.BatchReadFile(bounded.data(), bounded.size()) &&
+                counters->physical == std::vector<Range>{{1, limit}, {limit + 1, 1}},
+            "Merging adjacent reads exceeded the scratch limit");
+    std::array<Request, 2> oversized {request(0, body.size(), body.data()), request(limit + 1, 1, out[0].data())};
+    counters->physical.clear();
+    require(reader.BatchReadFile(oversized.data(), oversized.size()) &&
+                counters->physical == std::vector<Range>{{0, body.size()}, {limit + 1, 1}} && body.back() == 'x',
+            "A large independent range must read directly into its destination");
+}
+
+// Independent IO oracle for the same probe order and scoring code.
+class ReferenceReader : public SPTAG::Helper::SimpleFileIO {
+public:
+    bool BatchReadFile(Request *requests, uint32_t count) override {
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &r = requests[i];
+            if (ReadBinary(r.m_readSize, r.m_buffer, r.m_offset) != r.m_readSize) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
 struct ReaderFactory {
@@ -187,7 +241,7 @@ struct ReaderFactory {
             };
         } else {
             SPTAG::SPANN::f_createAsyncIO = [] {
-                return std::make_shared<SPTAG::Helper::SimpleFileIO>();
+                return std::make_shared<ReferenceReader>();
             };
         }
     }
@@ -260,7 +314,8 @@ Hits search_postings(const Fixture &fixture,
                      const std::shared_ptr<SPTAG::VectorIndex> &head,
                      const std::shared_ptr<Counters> &counters,
                      bool delta = false,
-                     bool truth = false) {
+                     bool truth = false,
+                     int posting_stride = 1) {
     ReaderFactory factory(counters);
     SPTAG::SPANN::ExtraStaticSearcher<float> searcher;
     SPTAG::SPANN::Options options;
@@ -279,19 +334,33 @@ Hits search_postings(const Fixture &fixture,
     }
     SPTAG::SPANN::ExtraWorkSpace workspace;
     workspace.Initialize(8192, 4, Fixture::heads, Fixture::pages * 4096, false);
-    for (int posting = 0; posting < int(Fixture::heads); ++posting) {
+    for (int posting = 0; posting < int(Fixture::heads); posting += posting_stride) {
         if (searcher.CheckValidPosting(posting)) {
             workspace.m_postingIDs.push_back(posting);
         }
     }
     require(!workspace.m_postingIDs.empty(), "Fixture has no populated postings");
+    std::reverse(workspace.m_postingIDs.begin(), workspace.m_postingIDs.end());
+    if (counters) {
+        counters->physical.clear();
+    }
     SPTAG::COMMON::QueryResultSet<float> query(fixture.vectors.data() + 7 * Fixture::dimension, 10);
     SPTAG::SPANN::SearchStats stats;
     std::set<int> targets {7, 8, 9};
     std::map<int, std::set<int>> found;
+    if (counters && counters->fail_batch) {
+        rejects([&] { searcher.SearchIndex(&workspace, query, head, &stats, nullptr, nullptr); },
+                "Search accepted a failed batch");
+        require(query.GetResult(0)->VID == -1 && stats.m_exCheck == 0, "Search scored a failed batch");
+        return {};
+    }
     searcher.SearchIndex(&workspace, query, head, &stats, truth ? &targets : nullptr, &found);
     require(stats.m_diskIOCount == workspace.m_postingIDs.size() && stats.m_diskAccessCount > 0,
-            "Posting view changed logical read statistics");
+            "Batched search changed logical read statistics");
+    if (counters) {
+        require(counters->batches == 1 && counters->logical.size() == workspace.m_postingIDs.size(),
+                "Query must submit exactly one request for each selected posting in one batch");
+    }
     query.SortResult();
     Hits hits;
     for (int rank = 0; rank < query.GetResultNum(); ++rank) {
@@ -308,18 +377,27 @@ void test_processing(const Fixture &fixture) {
     auto counters = std::make_shared<Counters>();
     const auto expected = search_postings(fixture, fixture.path, head, nullptr);
     require(search_postings(fixture, fixture.path, head, counters) == expected,
-            "Borrowed processing changed ranked IDs or distances");
-    require(counters->views > 0 && counters->copies == 0 && counters->max_view_bytes > 4096,
-            "Multi-page postings were not processed without copying");
+            "Batched reads changed ranked IDs or distances");
+    require(std::any_of(counters->logical.begin(), counters->logical.end(),
+                        [](auto range) { return range.second > 4096; }) &&
+                counters->physical.size() < counters->logical.size(),
+            "Real multi-page postings did not share any physical reads");
     require(counters->live == 0, "Posting reader survived its owning searcher");
+    counters = std::make_shared<Counters>();
+    const auto subset = search_postings(fixture, fixture.path, head, nullptr, false, false, 4);
+    require(search_postings(fixture, fixture.path, head, counters, false, false, 4) == subset &&
+                counters->logical.size() <= Fixture::heads / 4,
+            "A sparse probe plan read an unselected posting or changed ranking");
     for (const auto [delta, truth] : std::array<std::pair<bool, bool>, 2> {{{true, false}, {false, true}}}) {
         const auto control = search_postings(fixture, fixture.path, head, nullptr, delta, truth);
         counters = std::make_shared<Counters>();
         require(search_postings(fixture, fixture.path, head, counters, delta, truth) == control,
-                "Writable/diagnostic copying fallback changed results");
-        require(counters->views == 0 && counters->copies > 0 && counters->live == 0,
-                "Writable/diagnostic processing borrowed a read-only view");
+                "Writable or diagnostic processing changed ranked results");
     }
+    counters = std::make_shared<Counters>();
+    counters->fail_batch = true;
+    search_postings(fixture, fixture.path, head, counters);
+    require(counters->batches == 1 && counters->physical.empty(), "Search retried a failed posting batch");
     require(read_bytes(fixture.path / "postings.bin") == original_bytes,
             "Search modified immutable postings");
     const auto invalid = fixture.path.parent_path() / "invalid";
@@ -338,27 +416,32 @@ void test_processing(const Fixture &fixture) {
         }
         file.close();
         rejects([&] { search_postings(fixture, invalid, head, std::make_shared<Counters>()); },
-                "Malformed posting view was accepted");
+                "Malformed posting range was accepted");
     }
 }
 
-void test_bridge_toggle(const Fixture &fixture) {
-    require(::setenv("VORTEX_SPFRESH_POSTING_VIEW", "0", 1) == 0, "Cannot disable posting views");
-    auto copying = fixture.open();
-    require(::setenv("VORTEX_SPFRESH_POSTING_VIEW", "1", 1) == 0, "Cannot enable posting views");
-    auto mapped = fixture.open();
+void test_bridge_ranking(const Fixture &fixture) {
+    auto handle = fixture.open();
     for (uint32_t row : {7, 11, 31, 123, 1023, 2047, 4095}) {
-        require(fixture.search(copying.get(), row) == fixture.search(mapped.get(), row),
-                "Native handle A/B changed ranked IDs or distances");
+        const auto hits = fixture.search(handle.get(), row);
+        std::vector<float> distances(Fixture::rows);
+        for (uint32_t other = 0; other < Fixture::rows; ++other) {
+            for (uint32_t d = 0; d < Fixture::dimension; ++d) {
+                const float delta = fixture.vectors[row * Fixture::dimension + d] -
+                                    fixture.vectors[other * Fixture::dimension + d];
+                distances[other] += delta * delta;
+            }
+        }
+        std::set<int> seen;
+        for (const auto &[id, distance] : hits) {
+            require(id >= 0 && id < int(Fixture::rows) && seen.insert(id).second && distance == distances[id],
+                    "Bridge returned an invalid ID or distance");
+        }
+        std::partial_sort(distances.begin(), distances.begin() + hits.size(), distances.end());
+        for (size_t rank = 0; rank < hits.size(); ++rank) {
+            require(hits[rank].second == distances[rank], "All-probe bridge query changed top-k ranking");
+        }
     }
-    require(::setenv("VORTEX_SPFRESH_POSTING_VIEW", "invalid", 1) == 0, "Cannot set invalid toggle");
-    rejects([&] { fixture.open(); }, "Invalid posting-view toggle was accepted");
-    require(fixture.search(copying.get(), 7) == fixture.search(mapped.get(), 7),
-            "Changing the environment changed an already opened handle");
-    require(::unsetenv("VORTEX_SPFRESH_POSTING_VIEW") == 0, "Cannot restore posting-view default");
-    auto defaults = fixture.open();
-    require(fixture.search(defaults.get(), 7) == fixture.search(mapped.get(), 7),
-            "Default posting-view handle differs from explicit mode");
 }
 } // namespace
 
@@ -369,7 +452,7 @@ int main() {
         test_reader(scratch.path);
         Fixture fixture(scratch.path / "index");
         test_processing(fixture);
-        test_bridge_toggle(fixture);
+        test_bridge_ranking(fixture);
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
