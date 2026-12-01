@@ -42,6 +42,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if fs::read_to_string(build.join("patch-sha256.txt"))?.trim() != patch_hash {
         return Err("SPFresh patch mismatch; rebuild native libraries".into());
     }
+    if fs::read(build.join("posting_io.qualified.h"))? != fs::read("native/posting_io.h")? {
+        return Err("SPFresh posting reader mismatch; rebuild native libraries".into());
+    }
     let source = fs::read_to_string(build.join("source.txt"))?;
     for (args, expected) in [
         (
@@ -73,6 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "revision.txt",
         "patch-sha256.txt",
         "source.txt",
+        "posting_io.qualified.h",
         "zstd-library.txt",
         "libspfresh_core.a",
         "libspfresh_distance.a",

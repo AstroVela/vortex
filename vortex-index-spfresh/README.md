@@ -24,9 +24,9 @@ The explicit build script fetches SPFresh/SPFresh revision
 Use a fresh build directory when changing the revision/patch. Cargo never fetches
 native sources. The patch disables dynamic/SPDK/RocksDB branches and the external
 delete-map load, makes NUMA optional, and fixes destruction of uninitialized
-datasets. It selects upstream's checked synchronous posting reader (the AIO
-completion path ignores read errors) and makes query-result ownership exception
-safe. Float atomic accumulation during construction uses a correctly sized
+datasets. The static SDK and bridge use the same checked positional reader.
+Cargo verifies its header against the copy compiled into the SDK archive.
+The patch also makes query-result ownership exception safe. Float atomic accumulation during construction uses a correctly sized
 OpenMP operation rather than a platform-dependent `long` cast; an ordinary native
 test checks neighboring data and concurrent increments. SIMD intrinsics have
 per-function ISA targets; dispatch checks CPU and OS
@@ -255,7 +255,10 @@ After head routing, the static Float32 reader submits the selected postings as
 one batch per query vector. A request carries a page-aligned file offset, page
 length and destination in the query workspace. The reader validates every
 extent, sorts by offset and combines overlapping or adjacent ranges up to
-1 MiB per merged read. It reads an isolated range directly into its destination.
+1 MiB per merged read, subject to the OS limit on iovecs per syscall.
+A vectored read writes each distinct file byte directly into a probe's existing
+workspace buffer. Shared bytes are then copied to the other probes that need
+them. The query's posting-buffer budget covers all posting payload storage.
 Each destination retains its original probe position, so scoring and deduplication
 run in probe order. A failed batch aborts the query before any posting is scored.
 

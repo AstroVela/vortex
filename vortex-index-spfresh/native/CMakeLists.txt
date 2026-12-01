@@ -18,6 +18,9 @@ file(GLOB_RECURSE core CONFIGURE_DEPENDS
     "${SPFRESH_SOURCE}/AnnService/src/Helper/*.cpp")
 list(FILTER core EXCLUDE REGEX "(DistanceUtils|SIMDUtils|InstructionUtils|ExtraSPDKController)\\.cpp$")
 add_library(spfresh_core STATIC ${core})
+# Compile the same reader snapshot that build.sh qualifies for Cargo after CTest.
+configure_file(posting_io.h inputs/posting_io.h COPYONLY)
+target_include_directories(spfresh_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/inputs")
 target_include_directories(spfresh_core PUBLIC "${SPFRESH_SOURCE}/AnnService")
 target_include_directories(spfresh_core PUBLIC "${ZSTD_INCLUDE_DIR}")
 target_compile_definitions(spfresh_core PUBLIC SPTAG_STATIC_ONLY SPTAG_DISABLE_NUMA)

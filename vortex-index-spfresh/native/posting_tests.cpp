@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -104,9 +105,11 @@ using Request = SPTAG::Helper::AsyncReadRequest;
 struct Counters {
     std::vector<Range> logical;
     std::vector<Range> physical;
+    std::vector<std::pair<void *, size_t>> destinations;
     unsigned batches = 0;
     int live = 0;
     bool fail_batch = false;
+    bool short_read = false;
 };
 
 class CountingReader : public vortex_spfresh::PostingFileIO {
@@ -124,9 +127,16 @@ public:
         }
         return !counters_->fail_batch && PostingFileIO::BatchReadFile(requests, count);
     }
-    uint64_t ReadBinary(uint64_t size, char *buffer, uint64_t offset = UINT64_MAX) override {
+protected:
+    uint64_t read_at(uint64_t offset, const iovec *parts, int count) override {
+        size_t size = 0;
+        for (int i = 0; i < count; ++i) {
+            size += parts[i].iov_len;
+            counters_->destinations.emplace_back(parts[i].iov_base, parts[i].iov_len);
+        }
         counters_->physical.emplace_back(offset, size);
-        return PostingFileIO::ReadBinary(size, buffer, offset);
+        const auto actual = PostingFileIO::read_at(offset, parts, count);
+        return counters_->short_read && actual ? actual - 1 : actual;
     }
 
 private:
@@ -204,13 +214,39 @@ void test_reader(const std::filesystem::path &root) {
     const auto large = root / "large";
     write_bytes(large, std::string(limit + 2, 'x'));
     require(reader.Initialize(large.c_str(), std::ios::binary | std::ios::in), "Cannot open large file");
+    std::array<char, 4096> page_a{}, page_b{};
+    for (uint64_t second : {0u, 4096u}) {
+        std::array<Request, 2> pages{request(0, 4096, page_a.data()), request(second, 4096, page_b.data())};
+        counters->destinations.clear();
+        counters->physical.clear();
+        require(reader.BatchReadFile(pages.data(), pages.size()), "Page batch failed");
+        require(counters->physical == std::vector<Range>{{0, second + 4096}},
+                "Shared or adjacent pages did not use one physical read");
+        require(std::all_of(counters->destinations.begin(), counters->destinations.end(), [&](auto dest) {
+                    return (dest.first == page_a.data() || dest.first == page_b.data()) && dest.second == 4096;
+                }), "Posting payload was read into storage outside the 8 KiB workspace");
+        counters->short_read = true;
+        rejects([&] { reader.BatchReadFile(pages.data(), 1); }, "Single range accepted a short physical read");
+        rejects([&] { reader.BatchReadFile(pages.data(), 2); }, "Merged ranges accepted a short physical read");
+        counters->short_read = false;
+    }
+    std::vector<char> tiny(IOV_MAX + 1);
+    std::vector<Request> adjacent;
+    for (size_t i = 0; i < tiny.size(); ++i) {
+        adjacent.push_back(request(i, 1, &tiny[i]));
+    }
+    counters->physical.clear();
+    require(reader.BatchReadFile(adjacent.data(), adjacent.size()) &&
+                counters->physical == std::vector<Range>{{0, IOV_MAX}, {IOV_MAX, 1}} &&
+                std::all_of(tiny.begin(), tiny.end(), [](char value) { return value == 'x'; }),
+            "Vectored read crossed the platform segment limit or lost data");
     std::vector<char> body(limit + 1);
     std::array<Request, 3> bounded {request(1, limit - 1, body.data()), request(limit, 1, out[0].data()),
                                     request(limit + 1, 1, out[1].data())};
     counters->physical.clear();
     require(reader.BatchReadFile(bounded.data(), bounded.size()) &&
                 counters->physical == std::vector<Range>{{1, limit}, {limit + 1, 1}},
-            "Merging adjacent reads exceeded the scratch limit");
+            "Merging adjacent reads exceeded the physical read limit");
     std::array<Request, 2> oversized {request(0, body.size(), body.data()), request(limit + 1, 1, out[0].data())};
     counters->physical.clear();
     require(reader.BatchReadFile(oversized.data(), oversized.size()) &&
@@ -233,17 +269,10 @@ public:
 };
 
 struct ReaderFactory {
-    decltype(SPTAG::SPANN::f_createAsyncIO) previous = SPTAG::SPANN::f_createAsyncIO;
-    explicit ReaderFactory(const std::shared_ptr<Counters> &counters) {
-        if (counters) {
-            SPTAG::SPANN::f_createAsyncIO = [counters] {
-                return std::make_shared<CountingReader>(counters);
-            };
-        } else {
-            SPTAG::SPANN::f_createAsyncIO = [] {
-                return std::make_shared<ReferenceReader>();
-            };
-        }
+    using Factory = decltype(SPTAG::SPANN::f_createAsyncIO);
+    Factory previous = SPTAG::SPANN::f_createAsyncIO;
+    explicit ReaderFactory(Factory factory) {
+        SPTAG::SPANN::f_createAsyncIO = std::move(factory);
     }
     ~ReaderFactory() {
         SPTAG::SPANN::f_createAsyncIO = std::move(previous);
@@ -316,7 +345,10 @@ Hits search_postings(const Fixture &fixture,
                      bool delta = false,
                      bool truth = false,
                      int posting_stride = 1) {
-    ReaderFactory factory(counters);
+    std::optional<ReaderFactory> factory;
+    if (counters) {
+        factory.emplace([counters] { return std::make_shared<CountingReader>(counters); });
+    }
     SPTAG::SPANN::ExtraStaticSearcher<float> searcher;
     SPTAG::SPANN::Options options;
     options.m_indexDirectory = root;
@@ -348,7 +380,7 @@ Hits search_postings(const Fixture &fixture,
     SPTAG::SPANN::SearchStats stats;
     std::set<int> targets {7, 8, 9};
     std::map<int, std::set<int>> found;
-    if (counters && counters->fail_batch) {
+    if (counters && (counters->fail_batch || counters->short_read)) {
         rejects([&] { searcher.SearchIndex(&workspace, query, head, &stats, nullptr, nullptr); },
                 "Search accepted a failed batch");
         require(query.GetResult(0)->VID == -1 && stats.m_exCheck == 0, "Search scored a failed batch");
@@ -375,7 +407,12 @@ void test_processing(const Fixture &fixture) {
     auto head = vortex_spfresh_benchmark_index(handle.get()).GetMemoryIndex();
     const auto original_bytes = read_bytes(fixture.path / "postings.bin");
     auto counters = std::make_shared<Counters>();
-    const auto expected = search_postings(fixture, fixture.path, head, nullptr);
+    const auto expected = [&] {
+        ReaderFactory reference([] { return std::make_shared<ReferenceReader>(); });
+        return search_postings(fixture, fixture.path, head, nullptr);
+    }();
+    require(search_postings(fixture, fixture.path, head, nullptr) == expected,
+            "The unmodified static SDK factory failed to search the posting file");
     require(search_postings(fixture, fixture.path, head, counters) == expected,
             "Batched reads changed ranked IDs or distances");
     require(std::any_of(counters->logical.begin(), counters->logical.end(),
@@ -398,6 +435,10 @@ void test_processing(const Fixture &fixture) {
     counters->fail_batch = true;
     search_postings(fixture, fixture.path, head, counters);
     require(counters->batches == 1 && counters->physical.empty(), "Search retried a failed posting batch");
+    counters = std::make_shared<Counters>();
+    counters->short_read = true;
+    search_postings(fixture, fixture.path, head, counters);
+    require(counters->batches == 1 && counters->physical.size() == 1, "Search continued reading after a short read");
     require(read_bytes(fixture.path / "postings.bin") == original_bytes,
             "Search modified immutable postings");
     const auto invalid = fixture.path.parent_path() / "invalid";
@@ -424,22 +465,21 @@ void test_bridge_ranking(const Fixture &fixture) {
     auto handle = fixture.open();
     for (uint32_t row : {7, 11, 31, 123, 1023, 2047, 4095}) {
         const auto hits = fixture.search(handle.get(), row);
-        std::vector<float> distances(Fixture::rows);
+        std::vector<std::pair<float, int>> expected;
+        expected.reserve(Fixture::rows);
         for (uint32_t other = 0; other < Fixture::rows; ++other) {
+            float distance = 0;
             for (uint32_t d = 0; d < Fixture::dimension; ++d) {
                 const float delta = fixture.vectors[row * Fixture::dimension + d] -
                                     fixture.vectors[other * Fixture::dimension + d];
-                distances[other] += delta * delta;
+                distance += delta * delta;
             }
+            expected.emplace_back(distance, other);
         }
-        std::set<int> seen;
-        for (const auto &[id, distance] : hits) {
-            require(id >= 0 && id < int(Fixture::rows) && seen.insert(id).second && distance == distances[id],
-                    "Bridge returned an invalid ID or distance");
-        }
-        std::partial_sort(distances.begin(), distances.begin() + hits.size(), distances.end());
+        std::partial_sort(expected.begin(), expected.begin() + hits.size(), expected.end());
         for (size_t rank = 0; rank < hits.size(); ++rank) {
-            require(hits[rank].second == distances[rank], "All-probe bridge query changed top-k ranking");
+            require(std::make_pair(hits[rank].second, hits[rank].first) == expected[rank],
+                    "All-probe bridge query changed a ranked ID or distance");
         }
     }
 }

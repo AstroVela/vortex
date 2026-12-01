@@ -7,11 +7,12 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
-#include <limits>
+#include <limits.h>
 #include <memory>
 #include <stdexcept>
 #include <system_error>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
@@ -50,22 +51,15 @@ public:
         return true;
     }
 
-    uint64_t ReadBinary(uint64_t size, char *buffer, uint64_t offset = UINT64_MAX) override {
+    uint64_t ReadBinary(uint64_t size, char *buffer, uint64_t offset = UINT64_MAX) final {
         check_range(offset, size, buffer);
         uint64_t done = 0;
         while (done < size) {
-            const size_t len = std::min<uint64_t>(size - done, std::numeric_limits<ssize_t>::max());
-            const auto n = ::pread(fd_, buffer + done, len, static_cast<off_t>(offset + done));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                throw std::system_error(errno, std::generic_category(), "Cannot read posting range");
-            }
-            if (n == 0) {
-                throw std::runtime_error("Short read of posting range");
-            }
-            done += static_cast<uint64_t>(n);
+            // Stay below Linux's per-syscall byte limit even for an oversized single range.
+            const size_t length = std::min<uint64_t>(size - done, 1ULL << 30);
+            const iovec part{buffer + done, length};
+            read_exact(offset + done, &part, 1, length);
+            done += length;
         }
         return done;
     }
@@ -90,34 +84,38 @@ public:
         }
         std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->m_offset < b->m_offset; });
 
-        // Sorting changes IO order only. Each request still names its own scoring buffer.
+        // Each byte of a merged range goes directly to one of its final destinations.
+        // Only the already-read prefixes of overlapping requests need a copy.
         constexpr uint64_t max_merged_bytes = 1 << 20;
-        std::vector<char> scratch;
-        for (size_t i = 0; i < ordered.size();) {
-            const auto &first = *ordered[i];
-            const uint64_t start = first.m_offset;
-            uint64_t end = start + first.m_readSize;
-            size_t next = i + 1;
-            while (next < ordered.size() && ordered[next]->m_offset <= end) {
+        std::vector<iovec> parts;
+        for (size_t first = 0; first < ordered.size();) {
+            const uint64_t start = ordered[first]->m_offset;
+            uint64_t end = start;
+            size_t next = first;
+            bool overlaps = false;
+            parts.clear();
+            for (; next < ordered.size(); ++next) {
                 const auto &r = *ordered[next];
-                const uint64_t union_end = std::max(end, r.m_offset + r.m_readSize);
-                if (union_end - start > max_merged_bytes) {
+                const uint64_t request_end = r.m_offset + r.m_readSize;
+                if (r.m_offset > end || (next != first && std::max(end, request_end) - start > max_merged_bytes) ||
+                    (request_end > end && parts.size() == IOV_MAX)) {
                     break;
                 }
-                end = union_end;
-                ++next;
-            }
-            if (next == i + 1) {
-                ReadBinary(first.m_readSize, first.m_buffer, start);
-            } else {
-                scratch.resize(static_cast<size_t>(end - start));
-                ReadBinary(scratch.size(), scratch.data(), start);
-                for (size_t j = i; j < next; ++j) {
-                    const auto &r = *ordered[j];
-                    std::memcpy(r.m_buffer, scratch.data() + (r.m_offset - start), r.m_readSize);
+                overlaps |= r.m_offset < end;
+                if (request_end > end) {
+                    parts.push_back({r.m_buffer + (end - r.m_offset), static_cast<size_t>(request_end - end)});
+                    end = request_end;
                 }
             }
-            i = next;
+            if (parts.size() == 1) {
+                ReadBinary(end - start, static_cast<char *>(parts.front().iov_base), start);
+            } else {
+                read_exact(start, parts.data(), static_cast<int>(parts.size()), end - start);
+            }
+            if (overlaps) {
+                copy_overlaps(ordered.data() + first, next - first, parts, start);
+            }
+            first = next;
         }
         return true;
     }
@@ -146,7 +144,50 @@ public:
         }
     }
 
+protected:
+    // The single physical I/O hook serves both positional and vectored reads.
+    virtual uint64_t read_at(uint64_t offset, const iovec *parts, int count) {
+        ssize_t n;
+        do {
+            n = ::preadv(fd_, parts, count, static_cast<off_t>(offset));
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            throw std::system_error(errno, std::generic_category(), "Cannot read posting range");
+        }
+        return static_cast<uint64_t>(n);
+    }
+
 private:
+    void read_exact(uint64_t offset, const iovec *parts, int count, uint64_t bytes) {
+        if (read_at(offset, parts, count) != bytes) {
+            throw std::runtime_error("Short read of posting range");
+        }
+    }
+
+    static void copy_overlaps(const SPTAG::Helper::AsyncReadRequest *const *requests, size_t count,
+                              const std::vector<iovec> &parts, uint64_t part_start) {
+        // Requests are sorted by file offset. The iovecs contain consecutive, disjoint file spans.
+        size_t first_part = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto &r = *requests[i];
+            while (part_start + parts[first_part].iov_len <= r.m_offset) {
+                part_start += parts[first_part++].iov_len;
+            }
+            uint64_t skip = r.m_offset - part_start;
+            size_t copied = 0;
+            for (size_t j = first_part; copied < r.m_readSize; ++j) {
+                const auto &part = parts[j];
+                const size_t length = std::min<uint64_t>(r.m_readSize - copied, part.iov_len - skip);
+                const auto *source = static_cast<const char *>(part.iov_base) + skip;
+                if (source != r.m_buffer + copied) {
+                    std::memmove(r.m_buffer + copied, source, length);
+                }
+                copied += length;
+                skip = 0;
+            }
+        }
+    }
+
     void check_range(uint64_t offset, uint64_t size, const char *buffer) const {
         if (fd_ < 0 || offset > size_ || size > size_ - offset || (size && !buffer)) {
             throw std::runtime_error("Invalid posting read range");

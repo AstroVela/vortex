@@ -36,4 +36,5 @@ ctest --test-dir "$root/build" --output-on-failure
 for stamp in revision patch-sha256 source zstd-library; do
     cp "$root/build/$stamp.expected" "$root/build/$stamp.txt"
 done
+cp "$root/build/inputs/posting_io.h" "$root/build/posting_io.qualified.h"
 printf '\nexport VORTEX_SPFRESH_NATIVE=%q\n' "$root/build"
