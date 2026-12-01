@@ -249,7 +249,9 @@ the same handle with different routing budgets while a read is pending.
 2. Rust submits positional reads through `VortexReadAt` on the private file.
    It coalesces overlapping and adjacent extents up to 1 MiB, leaves gaps unread,
    and restores probe order with shared slices. Within one query the number
-   of outstanding reads is limited by the source concurrency and a cap of 32.
+   of outstanding reads is limited by the source concurrency and a cap of 32. The local
+   file reader splits the batch across at most four blocking workers. Each worker
+   reads its ranges into one aligned allocation and checks cancellation between reads.
 3. `vortex_spfresh_score` checks the count, lengths and alignment before reading
    any posting buffer. It restores deduplication state, applies the owned filter
    and scores in probe order. Dropping a pending Rust future destroys its

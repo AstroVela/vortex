@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use futures::FutureExt;
+use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::future::BoxFuture;
+use futures::stream;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -89,9 +92,30 @@ pub trait VortexReadAt: Send + Sync + 'static {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>>;
+
+    /// Read (offset, length) pairs and return buffers in request order.
+    /// The caller bounds concurrency independently of the source's own limit.
+    fn read_many(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        async move {
+            if max_concurrency == 0 {
+                vortex_bail!("Range read concurrency must be positive");
+            }
+            stream::iter(ranges)
+                .map(|(offset, len)| self.read_at(offset, len, alignment))
+                .buffered(self.concurrency().max(1).min(max_concurrency))
+                .try_collect()
+                .await
+        }
+        .boxed()
+    }
 }
 
-impl VortexReadAt for Arc<dyn VortexReadAt> {
+impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.as_ref().uri()
     }
@@ -116,32 +140,14 @@ impl VortexReadAt for Arc<dyn VortexReadAt> {
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         self.as_ref().read_at(offset, length, alignment)
     }
-}
 
-impl<R: VortexReadAt> VortexReadAt for Arc<R> {
-    fn uri(&self) -> Option<&Arc<str>> {
-        self.as_ref().uri()
-    }
-
-    fn coalesce_config(&self) -> Option<CoalesceConfig> {
-        self.as_ref().coalesce_config()
-    }
-
-    fn concurrency(&self) -> usize {
-        self.as_ref().concurrency()
-    }
-
-    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        self.as_ref().size()
-    }
-
-    fn read_at(
+    fn read_many(
         &self,
-        offset: u64,
-        length: usize,
+        ranges: Vec<(u64, usize)>,
         alignment: Alignment,
-    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        self.as_ref().read_at(offset, length, alignment)
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        self.as_ref().read_many(ranges, alignment, max_concurrency)
     }
 }
 

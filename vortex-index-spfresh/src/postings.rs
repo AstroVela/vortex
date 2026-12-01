@@ -3,9 +3,6 @@
 
 use std::ops::Range;
 
-use futures::StreamExt;
-use futures::TryStreamExt;
-use futures::stream;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -61,23 +58,23 @@ pub(crate) async fn read_postings(
         groups.push((range.clone(), i..i + 1));
     }
 
-    let reads = stream::iter(groups)
-        .map(|(range, members)| async move {
-            let length = usize::try_from(range.end - range.start)?;
-            let bytes = reader
-                .read_at(range.start, length, Alignment::of::<f32>())
-                .await?
-                .try_into_host()?
-                .await?;
-            if bytes.len() != length {
-                vortex_bail!("Short SPFresh posting read");
-            }
-            Ok::<_, vortex_error::VortexError>((range.start, members, bytes))
-        })
-        .buffer_unordered(reader.concurrency().clamp(1, 32));
-    futures::pin_mut!(reads);
+    let physical = groups
+        .iter()
+        .map(|(range, _)| Ok((range.start, usize::try_from(range.end - range.start)?)))
+        .collect::<VortexResult<Vec<_>>>()?;
+    let results = reader
+        .read_many(physical, Alignment::of::<f32>(), 32)
+        .await?;
+    if results.len() != groups.len() {
+        vortex_bail!("Wrong number of SPFresh posting buffers");
+    }
     let mut buffers = vec![ByteBuffer::empty(); ranges.len()];
-    while let Some((start, members, bytes)) = reads.try_next().await? {
+    for ((physical, members), result) in groups.into_iter().zip(results) {
+        let start = physical.start;
+        let bytes = result.try_into_host()?.await?;
+        if bytes.len() != usize::try_from(physical.end - start)? {
+            vortex_bail!("Short SPFresh posting read");
+        }
         for (ordinal, range) in &ordered[members] {
             let begin = usize::try_from(range.start - start)?;
             let end = usize::try_from(range.end - start)?;

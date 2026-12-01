@@ -128,6 +128,41 @@ fn test_file_read_with_real_file_single_thread() {
     assert_eq!(result, "success");
 }
 
+#[test]
+fn test_file_batch_preserves_order_alignment_and_short_reads() -> VortexResult<()> {
+    let file = NamedTempFile::new()?;
+    std::fs::write(file.path(), TEST_DATA)?;
+    block_on(|handle| {
+        async move {
+            let reader = FileReadAt::open(file.path(), handle)?;
+            let alignment = Alignment::new(64);
+            let ranges = vec![(9, 3), (0, 2), (9, 3), (1, 0)];
+            let result = reader.read_many(ranges, alignment, 3).await?;
+            assert_eq!(result.len(), 4);
+            for (buffer, data) in result.into_iter().zip([
+                &TEST_DATA[9..12],
+                &TEST_DATA[..2],
+                &TEST_DATA[9..12],
+                &TEST_DATA[..0],
+            ]) {
+                let buffer = buffer.try_into_host()?.await?;
+                assert_eq!(buffer.as_slice(), data);
+                assert!(buffer.is_empty() || (buffer.as_ptr() as usize).is_multiple_of(*alignment));
+            }
+            assert!(
+                reader
+                    .read_many(vec![(0, 1), (TEST_DATA.len() as u64, 1)], alignment, 1)
+                    .await
+                    .is_err()
+            );
+            assert!(reader.read_many(Vec::new(), alignment, 1).await?.is_empty());
+            assert!(reader.read_many(vec![(0, 1)], alignment, 0).await.is_err());
+            Ok(())
+        }
+        .boxed_local()
+    })
+}
+
 #[tokio::test]
 async fn test_file_read_with_real_file_tokio() {
     use std::io::Write;
