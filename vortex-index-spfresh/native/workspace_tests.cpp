@@ -108,8 +108,9 @@ cached(void *handle, const Fixture &fixture, uint32_t max_check = 4096, uint32_t
     const auto stats = vortex_spfresh_test_workspaces(handle);
     require(stats.thread_detached, "Upstream TLS retained a workspace after return");
     require(stats.postings && stats.heads, "Search did not retain handle-owned workspaces");
-    // Upstream rounds the hash capacity to the next strictly larger power of two.
-    require(stats.check_capacity > max_check && stats.check_capacity <= max_check * 2 &&
+    // BKT also reserves enough capacity for its graph-refinement budget.
+    require(stats.routing_max_check == max_check && stats.head_check_capacity > max_check &&
+                stats.scoring_table_allocations == 1 &&
                 stats.internal_results == internal_results &&
                 stats.posting_buffer_bytes == 0,
             "Retained workspace has the wrong query capacity");
@@ -304,26 +305,24 @@ void test_detached_plan(const Fixture &fixture) {
     std::array<int32_t, 5> expected_ids {}, ids {};
     std::array<float, 5> expected_distances {}, distances {};
     char error[1024] = {};
-    require(vortex_spfresh_search_filtered(handle.get(), query.data(), fixture.dimension, 1, 5, 4096, 64,
+    auto control = fixture.open();
+    require(vortex_spfresh_search_filtered(control.get(), query.data(), fixture.dimension, 1, 5, 4096, 64,
                                             fixture.pages, mask.data(), mask.size(), expected_ids.data(),
                                             expected_distances.data(), error) == 0, error);
 
-    // No indexed row has this ID. Preparing another plan must leave the scorer's table alone.
-    auto *workspace = static_cast<SPTAG::SPANN::ExtraWorkSpace *>(
-        const_cast<void *>(vortex_spfresh_test_workspaces(handle.get()).postings));
-    require(workspace && !workspace->m_deduper.CheckAndSet(fixture.rows), "Unexpected visited row");
     void *raw = nullptr;
     const SpFreshPostingRange *ranges = nullptr;
     uint32_t count = 0;
     require(vortex_spfresh_prepare(handle.get(), query.data(), fixture.dimension, 5, 4096, 64,
                                     fixture.pages, mask.data(), mask.size(), &raw, &ranges, &count, error) == 0, error);
     std::unique_ptr<void, decltype(&vortex_spfresh_free_plan)> plan(raw, vortex_spfresh_free_plan);
-    require(vortex_spfresh_test_workspaces(handle.get()).postings == workspace, "Prepare replaced the workspace");
-    require(workspace->m_deduper.CheckAndSet(fixture.rows), "Preparing a plan reset the scoring table");
+    require(vortex_spfresh_test_workspaces(handle.get()).scoring_table_allocations == 0,
+            "Preparing a plan allocated the scoring table");
     require(count > 0 && count <= 64, "Detached query did not select postings");
     std::fill(query.begin(), query.end(), 0);
     std::fill(mask.begin(), mask.end(), 0);
     fixture.search(handle.get(), 11, 1024, 32);
+    const auto peer = cached(handle.get(), fixture, 1024, 32);
 
     std::ifstream file(fixture.path / "postings.bin", std::ios::binary);
     std::vector<std::vector<uint32_t>> blocks(count);
@@ -346,6 +345,7 @@ void test_detached_plan(const Fixture &fixture) {
     require(score(count) != 0, "Score accepted a misaligned buffer");
     --buffers[0].data;
     require(score(count) == 0, error);
+    same_workspace(peer, cached(handle.get(), fixture, 1024, 32));
     require(ids == expected_ids && distances == expected_distances,
             "An interleaved search or mutated caller buffers changed the detached plan");
     require(score(count) != 0, "A consumed query plan was scored twice");
