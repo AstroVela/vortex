@@ -10612,6 +10612,7 @@ dependencies = [
  "cc",
  "codspeed-divan-compat",
  "futures",
+ "parking_lot",
  "rand 0.10.2",
  "rand_distr 0.6.0",
  "rustix",

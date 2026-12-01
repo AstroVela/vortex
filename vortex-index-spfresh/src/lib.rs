@@ -33,6 +33,8 @@ pub use builder::SpFreshIndexBuilder;
 #[cfg(feature = "native")]
 mod ffi;
 #[cfg(feature = "native")]
+mod postings;
+#[cfg(feature = "native")]
 mod provider;
 #[cfg(feature = "native")]
 mod validate;

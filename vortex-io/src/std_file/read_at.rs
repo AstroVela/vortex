@@ -13,14 +13,19 @@ use std::os::unix::fs::FileExt;
 use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::memory::DefaultHostAllocator;
+use vortex_array::memory::HostAllocator;
 use vortex_array::memory::HostAllocatorRef;
 use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
+use vortex_error::vortex_bail;
+use vortex_error::vortex_err;
+use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::CoalesceConfig;
 use crate::VortexReadAt;
@@ -135,4 +140,86 @@ impl VortexReadAt for FileReadAt {
         }
         .boxed()
     }
+
+    fn read_many(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        let file = Arc::clone(&self.file);
+        let handle = self.handle.clone();
+        let allocator = Arc::clone(&self.allocator);
+        async move {
+            if max_concurrency == 0 {
+                vortex_bail!("Range read concurrency must be positive");
+            }
+            if ranges.is_empty() {
+                return Ok(Vec::new());
+            }
+            // The file worker reads each chunk serially. Keep several chunks in flight on
+            // multicore nodes without scheduling an individual task per file range.
+            let workers = get_available_parallelism()
+                .unwrap_or(1)
+                .min(max_concurrency)
+                .min(4);
+            let chunk_len = ranges.len().div_ceil(workers).max(8);
+            let caller = Arc::new(());
+            let mut tasks = Vec::with_capacity(workers);
+            for chunk in ranges.chunks(chunk_len) {
+                let file = Arc::clone(&file);
+                let allocator = Arc::clone(&allocator);
+                let batch = chunk.to_vec();
+                let waiting = Arc::downgrade(&caller);
+                tasks.push(handle.spawn_blocking(move || {
+                    read_file_batch(&file, allocator.as_ref(), batch, alignment, &waiting)
+                }));
+            }
+            let result = futures::future::try_join_all(tasks).await;
+            drop(caller);
+            Ok(result?.into_iter().flatten().collect())
+        }
+        .boxed()
+    }
+}
+
+fn read_file_batch(
+    file: &File,
+    allocator: &dyn HostAllocator,
+    batch: Vec<(u64, usize)>,
+    alignment: Alignment,
+    waiting: &Weak<()>,
+) -> VortexResult<Vec<BufferHandle>> {
+    if waiting.strong_count() == 0 {
+        vortex_bail!("Local range read cancelled");
+    }
+    let mut total = 0usize;
+    let mut spans = Vec::with_capacity(batch.len());
+    for (offset, len) in batch {
+        let start = total
+            .checked_next_multiple_of(*alignment)
+            .ok_or_else(|| vortex_err!("Local range alignment overflow"))?;
+        total = start
+            .checked_add(len)
+            .ok_or_else(|| vortex_err!("Local range size overflow"))?;
+        spans.push((offset, start..total));
+    }
+    std::alloc::Layout::from_size_align(total, *alignment)
+        .map_err(|err| vortex_err!("Invalid local read allocation: {err}"))?;
+    let mut storage = allocator.allocate(total, alignment)?;
+    let data = storage.as_mut_slice();
+    let mut previous = 0;
+    for (offset, span) in &spans {
+        if waiting.strong_count() == 0 {
+            vortex_bail!("Local range read cancelled");
+        }
+        data[previous..span.start].fill(0);
+        read_exact_at(file, &mut data[span.clone()], *offset)?;
+        previous = span.end;
+    }
+    let bytes = storage.freeze();
+    Ok(spans
+        .into_iter()
+        .map(|(_, span)| BufferHandle::new_host(bytes.slice(span)))
+        .collect::<Vec<_>>())
 }

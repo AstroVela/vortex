@@ -40,4 +40,13 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         Compat::new(self.inner().read_at(offset, length, alignment)).boxed()
     }
+
+    fn read_many(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        Compat::new(self.inner().read_many(ranges, alignment, max_concurrency)).boxed()
+    }
 }

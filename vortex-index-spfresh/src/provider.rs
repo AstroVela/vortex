@@ -55,7 +55,7 @@ pub struct SpFreshLimits {
     pub max_rows: u32,
     /// Maximum vectors in one batch. Queries/results are buffered in memory.
     pub max_batch_vectors: u32,
-    /// Maximum posting-buffer allocation for one native query (pages * probes * 4096).
+    /// Upper bound on posting bytes for one pending raw query (pages × probes × 4096).
     pub max_posting_buffer_bytes: u64,
 }
 
@@ -70,14 +70,12 @@ impl Default for SpFreshLimits {
     }
 }
 
-/// Read-only, blocking native provider for pinned SPFresh static bundles.
+/// Read-only native provider for pinned SPFresh static bundles.
 ///
-/// Requires the `native` feature and a local-file-capable sealed store. Call open
-/// and search on a blocking worker; async signatures do not make native IO async.
-/// All native operations in this bridge are serialized across handles. Each handle
-/// retains one search workspace pair, detached from thread-local storage between
-/// calls and discarded on capacity-option changes or search errors. Initial construction
-/// is opt-in via [`Self::with_builder`]; opened indexes have no mutation capability.
+/// Opening materializes and validates a private lease. Raw search runs native routing and
+/// scoring on the calling worker, and awaits positional posting reads between those phases.
+/// Native workspaces detach from thread-local storage before every await. Initial construction
+/// is opt-in via [`Self::with_builder`].
 /// The owner must qualify recall for its workload.
 #[derive(Debug)]
 pub struct SpFreshProvider {
@@ -304,9 +302,7 @@ impl SpFreshIndex {
             vortex_bail!("RaBitQ query options require a quantized generation");
         }
         native.rabitq.unwrap_or_default().validate()?;
-        // Posting reads are truncated by the bundle page limit when the index is
-        // opened; search_pages must equal that limit (validated above), so each
-        // native page buffer holds exactly posting_page_limit pages.
+        // Each selected extent fits the sealed page limit. Bound the full plan before routing.
         let pages = u64::from(self.bundle.posting_page_limit);
         if self.quantized.is_none()
             && pages * u64::from(native.internal_results) * 4096
@@ -325,7 +321,7 @@ impl SpFreshIndex {
         Ok(())
     }
 
-    fn run(
+    async fn run(
         &self,
         queries: &[f32],
         k: u32,
@@ -383,7 +379,8 @@ impl SpFreshIndex {
                 options.internal_results,
                 options.search_pages,
                 allowed.as_deref(),
-            )?
+            )
+            .await?
             .into_iter()
             .map(|hits| {
                 let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
@@ -444,7 +441,8 @@ impl VectorIndex for SpFreshIndex {
     ) -> VortexResult<Vec<SearchHit>> {
         let (k, native_options) = self.options(options, filter)?;
         self.validate_query(query)?;
-        self.run(query, k, native_options, filter)?
+        self.run(query, k, native_options, filter)
+            .await?
             .pop()
             .ok_or_else(|| vortex_err!("Missing SPFresh result"))
     }
@@ -469,6 +467,6 @@ impl VectorIndex for SpFreshIndex {
             .iter()
             .flat_map(|query| query.iter().copied())
             .collect::<Vec<_>>();
-        self.run(&flat, k, native_options, filter)
+        self.run(&flat, k, native_options, filter).await
     }
 }

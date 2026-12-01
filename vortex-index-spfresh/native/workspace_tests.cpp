@@ -111,7 +111,7 @@ cached(void *handle, const Fixture &fixture, uint32_t max_check = 4096, uint32_t
     // Upstream rounds the hash capacity to the next strictly larger power of two.
     require(stats.check_capacity > max_check && stats.check_capacity <= max_check * 2 &&
                 stats.internal_results == internal_results &&
-                stats.posting_buffer_bytes == fixture.pages * 4096,
+                stats.posting_buffer_bytes == 0,
             "Retained workspace has the wrong query capacity");
     return stats;
 }
@@ -293,6 +293,56 @@ void test_filtered_search(const Fixture &fixture) {
     require(fixture.search(handle.get(), 7, 4096, 256, 256) == all,
             "Retained workspace leaked its previous filter");
     require(vortex_spfresh_test_workspaces(handle.get()).thread_detached, "Filtered call leaked TLS");
+}
+
+void test_detached_plan(const Fixture &fixture) {
+    auto handle = fixture.open();
+    std::vector<float> query(fixture.vectors.begin() + 7 * fixture.dimension,
+                             fixture.vectors.begin() + 8 * fixture.dimension);
+    std::vector<uint8_t> mask((fixture.rows + 7) / 8, 0x55);
+    if (fixture.rows % 8) mask.back() &= (1u << (fixture.rows % 8)) - 1;
+    std::array<int32_t, 5> expected_ids {}, ids {};
+    std::array<float, 5> expected_distances {}, distances {};
+    char error[1024] = {};
+    require(vortex_spfresh_search_filtered(handle.get(), query.data(), fixture.dimension, 1, 5, 4096, 64,
+                                            fixture.pages, mask.data(), mask.size(), expected_ids.data(),
+                                            expected_distances.data(), error) == 0, error);
+
+    void *raw = nullptr;
+    const SpFreshPostingRange *ranges = nullptr;
+    uint32_t count = 0;
+    require(vortex_spfresh_prepare(handle.get(), query.data(), fixture.dimension, 5, 4096, 64,
+                                    fixture.pages, mask.data(), mask.size(), &raw, &ranges, &count, error) == 0, error);
+    std::unique_ptr<void, decltype(&vortex_spfresh_free_plan)> plan(raw, vortex_spfresh_free_plan);
+    require(count > 0 && count <= 64, "Detached query did not select postings");
+    std::fill(query.begin(), query.end(), 0);
+    std::fill(mask.begin(), mask.end(), 0);
+    fixture.search(handle.get(), 11, 1024, 32);
+
+    std::ifstream file(fixture.path / "postings.bin", std::ios::binary);
+    std::vector<std::vector<uint32_t>> blocks(count);
+    std::vector<SpFreshPostingBuffer> buffers(count);
+    for (size_t i = 0; i < count; ++i) {
+        blocks[i].resize(ranges[i].length / sizeof(uint32_t));
+        file.seekg(ranges[i].offset);
+        file.read(reinterpret_cast<char *>(blocks[i].data()), ranges[i].length);
+        require(bool(file), "Cannot read a planned test extent");
+        buffers[i] = {reinterpret_cast<const uint8_t *>(blocks[i].data()), ranges[i].length};
+    }
+    const auto score = [&](uint32_t n) {
+        return vortex_spfresh_score(plan.get(), buffers.data(), n, ids.size(), ids.data(), distances.data(), error);
+    };
+    require(score(count - 1) != 0, "Score accepted missing ranges");
+    --buffers[0].length;
+    require(score(count) != 0, "Score accepted a short buffer");
+    ++buffers[0].length;
+    ++buffers[0].data;
+    require(score(count) != 0, "Score accepted a misaligned buffer");
+    --buffers[0].data;
+    require(score(count) == 0, error);
+    require(ids == expected_ids && distances == expected_distances,
+            "An interleaved search or mutated caller buffers changed the detached plan");
+    require(score(count) != 0, "A consumed query plan was scored twice");
 }
 
 void test_unfiltered_posting_radius(const Fixture &fixture) {
@@ -516,7 +566,7 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
         const auto stats = vortex_spfresh_test_workspaces(handle);
         require(stats.checked_leaves + stats.direct_head_distances <= limit,
                 "Filtered search exceeded the head-check budget");
-        require(stats.selected_postings <= shortlist && stats.posting_buffer_bytes == pages * 4096,
+        require(stats.selected_postings <= shortlist && stats.posting_buffer_bytes == 0,
                 "Filtered routing changed the posting or page budget");
         const auto owner_bytes = (rows + 1) * sizeof(size_t) + heads * sizeof(int32_t) + member_bytes;
         require(stats.posting_member_bytes == member_bytes && stats.posting_owner_bytes == owner_bytes,
@@ -734,6 +784,7 @@ int main() {
         test_option_changes(first);
         test_error_cleanup(first);
         test_filtered_search(first);
+        test_detached_plan(first);
         test_unfiltered_posting_radius(masked);
         test_masked_posting_radius(masked);
         test_filtered_routing_budget(scratch.path / "routing-budget");

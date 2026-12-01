@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -14,6 +15,7 @@
 
 #include "inc/Core/BKT/Index.h"
 #include "inc/Core/SPANN/Index.h"
+#include "inc/Core/SPANN/ExtraStaticSearcher.h"
 #include "inc/Helper/SimpleIniReader.h"
 
 namespace SPTAG::SPANN {
@@ -29,9 +31,11 @@ struct PostingReaderFactory {
     decltype(SPTAG::SPANN::f_createAsyncIO) previous;
     PostingReaderFactory(const PostingReaderFactory &) = delete;
     PostingReaderFactory &operator=(const PostingReaderFactory &) = delete;
-    PostingReaderFactory() : previous(SPTAG::SPANN::f_createAsyncIO) {
-        SPTAG::SPANN::f_createAsyncIO = [] {
-            return std::make_shared<vortex_spfresh::PostingFileIO>();
+    explicit PostingReaderFactory(std::shared_ptr<vortex_spfresh::PostingFileIO> &reader)
+        : previous(SPTAG::SPANN::f_createAsyncIO) {
+        SPTAG::SPANN::f_createAsyncIO = [&reader] {
+            reader = std::make_shared<vortex_spfresh::PostingFileIO>();
+            return reader;
         };
     }
     ~PostingReaderFactory() {
@@ -55,6 +59,7 @@ struct Workspaces {
 
 struct Handle {
     SPTAG::SPANN::Index<float> index;
+    std::shared_ptr<vortex_spfresh::PostingFileIO> reader;
     uint32_t dimension;
     uint32_t rows;
     uint32_t posting_pages;
@@ -109,14 +114,8 @@ void check(SPTAG::ErrorCode result, const char *operation) {
 }
 
 template <class F>
-int boundary(char *error, F &&function) noexcept {
+int checked(char *error, F &&function) noexcept {
     try {
-        std::lock_guard<std::mutex> lock(native_mutex);
-        std::call_once(logger_initialized, [] {
-            SPTAG::g_pLogger =
-                std::make_shared<SPTAG::Helper::SimpleLogger>(SPTAG::Helper::LogLevel::LL_Warning);
-        });
-        Workspaces workspaces;
         function();
         return 0;
     } catch (const std::exception &exception) {
@@ -126,6 +125,50 @@ int boundary(char *error, F &&function) noexcept {
     }
     return -1;
 }
+
+template <class F>
+int boundary(char *error, F &&function) noexcept {
+    return checked(error, [&] {
+        std::lock_guard<std::mutex> lock(native_mutex);
+        std::call_once(logger_initialized, [] {
+            SPTAG::g_pLogger =
+                std::make_shared<SPTAG::Helper::SimpleLogger>(SPTAG::Helper::LogLevel::LL_Warning);
+        });
+        Workspaces workspaces;
+        function();
+    });
+}
+
+SPTAG::SPANN::ExtraWorkSpace &routing_workspace(Handle &handle, uint32_t max_check, uint32_t probes) {
+    auto &workspace = SPTAG::SPANN::Index<float>::m_workspace;
+    if (!workspace) {
+        workspace = std::make_shared<SPTAG::SPANN::ExtraWorkSpace>();
+        workspace->Initialize(max_check, handle.index.GetOptions()->m_hashExp, probes, 0, false);
+    }
+    return *workspace;
+}
+
+struct QueryPlan {
+    Handle &handle;
+    std::vector<float> query;
+    std::vector<uint8_t> allowed;
+    SPTAG::COMMON::QueryResultSet<float> heap;
+    std::vector<SpFreshPostingRange> ranges;
+    std::vector<SPTAG::SizeType> admitted_heads;
+    uint32_t k;
+    uint32_t max_check;
+    uint32_t probes;
+    bool scored = false;
+#ifdef VORTEX_SPFRESH_TESTING
+    SPTAG::SPANN::SearchStats stats;
+#endif
+
+    QueryPlan(Handle &owner, const float *vector, uint32_t top_k, uint32_t check_limit, uint32_t probe_limit)
+        : handle(owner), query(vector, vector + owner.dimension), heap(query.data(), probe_limit),
+          k(top_k), max_check(check_limit), probes(probe_limit) {}
+    QueryPlan(const QueryPlan &) = delete;
+    QueryPlan &operator=(const QueryPlan &) = delete;
+};
 } // namespace
 
 extern "C" int vortex_spfresh_build(const char *root,
@@ -219,7 +262,7 @@ extern "C" int vortex_spfresh_open(const char *root,
             throw std::runtime_error("Invalid SPFresh bundle dimensions or page limit");
         }
         auto handle = std::make_unique<Handle>();
-        PostingReaderFactory posting_reader;
+        PostingReaderFactory posting_reader(handle->reader);
         handle->dimension = dimension;
         handle->rows = rows;
         handle->posting_pages = posting_pages;
@@ -276,6 +319,137 @@ extern "C" int vortex_spfresh_open(const char *root,
     });
 }
 
+extern "C" int vortex_spfresh_prepare(void *opaque, const float *query, uint32_t dimension, uint32_t k,
+                                      uint32_t max_check, uint32_t probes, uint32_t pages,
+                                      const uint8_t *allowed, uint32_t allowed_bytes, void **output,
+                                      const SpFreshPostingRange **ranges, uint32_t *range_count, char *error) {
+    return boundary(error, [&] {
+        if (!output || !ranges || !range_count) {
+            throw std::runtime_error("Missing SPFresh plan outputs");
+        }
+        *output = nullptr;
+        *ranges = nullptr;
+        *range_count = 0;
+        if (!opaque || !query) {
+            throw std::runtime_error("Missing SPFresh query or handle");
+        }
+        auto &handle = *static_cast<Handle *>(opaque);
+        if (dimension != handle.dimension || k == 0 || k > handle.rows || probes < k || probes > 4096 ||
+            max_check < probes || max_check > 1048576 || pages != handle.posting_pages) {
+            throw std::runtime_error("Invalid SPFresh query options");
+        }
+        const uint32_t mask_bytes = (handle.rows + 7) / 8;
+        if ((allowed == nullptr && allowed_bytes != 0) ||
+            (allowed != nullptr && (allowed_bytes != mask_bytes ||
+             (handle.rows % 8 && (allowed[mask_bytes - 1] >> (handle.rows % 8)) != 0)))) {
+            throw std::runtime_error("Invalid SPFresh allowed-ID bitmap");
+        }
+        SearchWorkspaces workspaces(handle, max_check, probes);
+        for (uint32_t i = 0; i < dimension; ++i) {
+            if (!std::isfinite(query[i])) {
+                throw std::runtime_error("Non-finite query component");
+            }
+        }
+        auto plan = std::make_unique<QueryPlan>(handle, query, k, max_check, probes);
+        if (allowed) {
+            plan->allowed.assign(allowed, allowed + allowed_bytes);
+        }
+        const auto set = [&](const char *key, uint32_t value, const char *section) {
+            check(handle.index.SetParameter(key, std::to_string(value).c_str(), section), key);
+        };
+        set("MaxCheck", max_check, "BuildHead");
+        set("MaxCheck", max_check, "BuildSSDIndex");
+        set("SearchInternalResultNum", probes, "BuildSSDIndex");
+        set("SearchPostingPageLimit", pages, "BuildSSDIndex");
+        const auto postings = std::static_pointer_cast<SPTAG::SPANN::ExtraStaticSearcher<float>>(
+            handle.index.GetDiskIndex());
+        const auto capture = [&](SPTAG::SPANN::ExtraWorkSpace &workspace, auto &, const auto &admitted) {
+            plan->admitted_heads = admitted;
+            plan->ranges.reserve(workspace.m_postingIDs.size());
+            for (auto id : workspace.m_postingIDs) {
+                const auto extent = postings->DescribePosting(id);
+                if (extent.bytes > uint64_t(pages) * 4096) {
+                    throw std::runtime_error("Posting exceeds page limit");
+                }
+                plan->ranges.push_back({extent.offset, static_cast<uint32_t>(extent.bytes),
+                                        static_cast<uint32_t>(extent.recordOffset), static_cast<uint32_t>(extent.records)});
+            }
+        };
+#ifdef VORTEX_SPFRESH_TESTING
+        auto *stats = &plan->stats;
+#else
+        constexpr auto stats = nullptr;
+#endif
+        routing_workspace(handle, max_check, probes);
+        check(handle.index.RoutePostings(plan->heap, plan->allowed.empty() ? nullptr : plan->allowed.data(),
+                                         handle.rows, stats, capture), "RoutePostings");
+        workspaces.retain();
+        *range_count = static_cast<uint32_t>(plan->ranges.size());
+        *ranges = plan->ranges.data();
+        *output = plan.release();
+    });
+}
+
+extern "C" int vortex_spfresh_score(void *opaque, const SpFreshPostingBuffer *buffers, uint32_t count,
+                                    uint32_t k, int32_t *ids, float *distances, char *error) {
+    return boundary(error, [&] {
+        if (!opaque || !ids || !distances || (count && !buffers)) {
+            throw std::runtime_error("Missing SPFresh score buffer");
+        }
+        auto &plan = *static_cast<QueryPlan *>(opaque);
+        auto &handle = plan.handle;
+        if (plan.scored || k != plan.k || count != plan.ranges.size()) {
+            throw std::runtime_error("Invalid SPFresh score plan");
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (buffers[i].length != plan.ranges[i].length || !buffers[i].data ||
+                reinterpret_cast<uintptr_t>(buffers[i].data) % alignof(float) != 0) {
+                throw std::runtime_error("Invalid SPFresh posting buffer length or alignment");
+            }
+        }
+        plan.scored = true;
+        SearchWorkspaces workspaces(handle, plan.max_check, plan.probes);
+        auto &workspace = routing_workspace(handle, plan.max_check, plan.probes);
+        workspace.m_deduper.clear();
+        for (auto id : plan.admitted_heads) {
+            workspace.m_deduper.CheckAndSet(id);
+        }
+#ifdef VORTEX_SPFRESH_TESTING
+        auto *stats = &plan.stats;
+#else
+        SPTAG::SPANN::SearchStats *const stats = nullptr;
+#endif
+        const auto *allowed = plan.allowed.empty() ? nullptr : plan.allowed.data();
+        for (size_t i = 0; i < count; ++i) {
+            const auto &range = plan.ranges[i];
+            if (stats) {
+                stats->m_diskAccessCount += range.length / 4096;
+            }
+            handle.index.ScorePostingRecords(plan.heap, workspace.m_deduper, buffers[i].data + range.record_offset,
+                                             range.records, allowed, handle.rows, stats);
+        }
+        plan.heap.SortResult();
+        for (uint32_t rank = 0; rank < k; ++rank) {
+            const auto &hit = *plan.heap.GetResult(rank);
+            if (hit.VID < -1 || hit.VID >= static_cast<int>(handle.rows) ||
+                (hit.VID >= 0 && (!std::isfinite(hit.Dist) || hit.Dist < 0 ||
+                 (!plan.allowed.empty() && !(plan.allowed[hit.VID / 8] & (1u << (hit.VID % 8))))))) {
+                throw std::runtime_error("Invalid native search result");
+            }
+            ids[rank] = hit.VID;
+            distances[rank] = hit.Dist;
+        }
+#ifdef VORTEX_SPFRESH_TESTING
+        handle.search_stats = plan.stats;
+#endif
+        workspaces.retain();
+    });
+}
+
+extern "C" void vortex_spfresh_free_plan(void *opaque) {
+    delete static_cast<QueryPlan *>(opaque);
+}
+
 extern "C" int vortex_spfresh_search(void *opaque,
                                      const float *queries,
                                      uint32_t dimension,
@@ -315,56 +489,46 @@ extern "C" int vortex_spfresh_search_filtered(void *opaque,
                                               int32_t *ids,
                                               float *distances,
                                               char *error) {
-    return boundary(error, [&] {
+    return checked(error, [&] {
+        if (!opaque || !queries || !ids || !distances || !count) {
+            throw std::runtime_error("Invalid SPFresh batch");
+        }
         auto &handle = *static_cast<Handle *>(opaque);
-        if (dimension != handle.dimension || count == 0 || k == 0 || k > handle.rows ||
-            internal_results < k || internal_results > 4096 || max_check < internal_results ||
-            max_check > 1048576 || search_pages != handle.posting_pages) {
-            throw std::runtime_error("Invalid SPFresh query options");
-        }
-        const uint32_t mask_bytes = (handle.rows + 7) / 8;
-        if ((allowed == nullptr && allowed_bytes != 0) ||
-            (allowed != nullptr &&
-             (allowed_bytes != mask_bytes ||
-              (handle.rows % 8 != 0 && (allowed[mask_bytes - 1] >> (handle.rows % 8)) != 0)))) {
-            throw std::runtime_error("Invalid SPFresh allowed-ID bitmap");
-        }
-        SearchWorkspaces workspaces(handle, max_check, internal_results);
-        const auto set = [&](const char *name, uint32_t value, const char *section) {
-            check(handle.index.SetParameter(name, std::to_string(value).c_str(), section), name);
-        };
-        set("MaxCheck", max_check, "BuildHead");
-        set("MaxCheck", max_check, "BuildSSDIndex");
-        set("SearchInternalResultNum", internal_results, "BuildSSDIndex");
-        set("SearchPostingPageLimit", search_pages, "BuildSSDIndex");
-#ifdef VORTEX_SPFRESH_TESTING
-        auto *stats = &handle.search_stats;
-#else
-        constexpr auto stats = nullptr;
-#endif
-        for (uint32_t query = 0; query < count; ++query) {
-            const float *vector = queries + static_cast<size_t>(query) * dimension;
-            for (uint32_t component = 0; component < dimension; ++component) {
-                if (!std::isfinite(vector[component])) {
-                    throw std::runtime_error("Non-finite query component");
-                }
+        for (uint32_t q = 0; q < count; ++q) {
+            void *raw = nullptr;
+            const SpFreshPostingRange *ranges = nullptr;
+            uint32_t size = 0;
+            if (vortex_spfresh_prepare(opaque, queries + size_t(q) * dimension, dimension, k, max_check,
+                                       internal_results, search_pages, allowed, allowed_bytes, &raw, &ranges, &size, error)) {
+                throw std::runtime_error(error);
             }
-            SPTAG::COMMON::QueryResultSet<float> result(vector, static_cast<int>(k));
-            check(handle.index.SearchIndexFiltered(result, allowed, handle.rows, stats), "SearchIndexFiltered");
-            for (uint32_t rank = 0; rank < k; ++rank) {
-                const auto &hit = *result.GetResult(static_cast<int>(rank));
-                if (hit.VID < -1 || hit.VID >= static_cast<int>(handle.rows) ||
-                    (hit.VID >= 0 &&
-                     (!std::isfinite(hit.Dist) || hit.Dist < 0 ||
-                      (allowed != nullptr && (allowed[hit.VID / 8] & (uint8_t(1) << (hit.VID % 8))) == 0)))) {
-                    throw std::runtime_error("Invalid native search result");
+            std::unique_ptr<QueryPlan> plan(static_cast<QueryPlan *>(raw));
+            size_t bytes = 0;
+            for (size_t i = 0; i < size; ++i) {
+                if (ranges[i].length > std::numeric_limits<size_t>::max() - bytes) {
+                    throw std::runtime_error("SPFresh posting batch size overflow");
                 }
-                const auto offset = static_cast<size_t>(query) * k + rank;
-                ids[offset] = hit.VID;
-                distances[offset] = hit.Dist;
+                bytes += ranges[i].length;
+            }
+            std::unique_ptr<uint8_t[]> storage(new uint8_t[bytes]);
+            std::vector<SPTAG::Helper::AsyncReadRequest> requests(size);
+            std::vector<SpFreshPostingBuffer> buffers(size);
+            auto *next = storage.get();
+            for (size_t i = 0; i < size; ++i) {
+                requests[i].m_offset = ranges[i].offset;
+                requests[i].m_readSize = ranges[i].length;
+                requests[i].m_buffer = reinterpret_cast<char *>(next);
+                buffers[i] = {next, ranges[i].length};
+                next += ranges[i].length;
+            }
+            if (size && !handle.reader->BatchReadFile(requests.data(), size)) {
+                throw std::runtime_error("Static posting batch read failed");
+            }
+            if (vortex_spfresh_score(raw, buffers.data(), size, k, ids + size_t(q) * k,
+                                     distances + size_t(q) * k, error)) {
+                throw std::runtime_error(error);
             }
         }
-        workspaces.retain();
     });
 }
 
@@ -450,9 +614,9 @@ SpFreshWorkspaceStats vortex_spfresh_test_workspaces(void *opaque) {
         }
         if (handle.spann_workspace) {
             auto &workspace = *handle.spann_workspace;
-            stats.internal_results = static_cast<uint32_t>(workspace.m_pageBuffers.size());
+            stats.internal_results = handle.workspace_internal_results;
             stats.check_capacity = workspace.m_deduper.MaxCheck();
-            stats.posting_buffer_bytes = workspace.m_pageBuffers[0].GetPageSize();
+            stats.posting_buffer_bytes = workspace.m_pageBuffers.empty() ? 0 : workspace.m_pageBuffers[0].GetPageSize();
             stats.selected_postings = static_cast<uint32_t>(workspace.m_postingIDs.size());
         }
     }

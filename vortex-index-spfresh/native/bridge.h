@@ -5,7 +5,7 @@
 
 // Buffers and handle are caller-owned. Errors are NUL-terminated in 1024 bytes.
 // Only trusted, validated static Float32/L2 files in the closed bundle are accepted.
-// Calls are serialized; the caller must not close a handle still in use.
+// Native CPU calls serialize. Keep the handle alive until all of its plans are freed.
 // The private bundle must remain immutable until close.
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +26,29 @@ int vortex_spfresh_open(const char *root,
                         uint32_t posting_pages,
                         void **handle,
                         char *error);
+typedef struct {
+    uint64_t offset;
+    uint32_t length;
+    uint32_t record_offset;
+    uint32_t records;
+} SpFreshPostingRange;
+
+typedef struct {
+    const uint8_t *data;
+    uint64_t length;
+} SpFreshPostingBuffer;
+
+// One vector per plan. The plan owns the query, filter, head heap and range array.
+// The range array stays valid until free. Read it in probe order or restore that order before score.
+int vortex_spfresh_prepare(void *handle, const float *query, uint32_t dimension, uint32_t k,
+                           uint32_t max_check, uint32_t probes, uint32_t pages,
+                           const uint8_t *allowed, uint32_t allowed_bytes, void **plan,
+                           const SpFreshPostingRange **ranges, uint32_t *range_count, char *error);
+// Supply exactly one Float32-aligned buffer per range. Score a plan once, then free it.
+int vortex_spfresh_score(void *plan, const SpFreshPostingBuffer *buffers, uint32_t count,
+                         uint32_t k, int32_t *ids, float *distances, char *error);
+void vortex_spfresh_free_plan(void *plan);
+
 int vortex_spfresh_search(void *handle,
                           const float *queries,
                           uint32_t dimension,
