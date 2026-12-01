@@ -208,17 +208,22 @@ bundle page limit when the index is opened; in this static path a smaller
 per-query search_pages would shrink the native read buffers without reducing
 IO, so values below the page limit are rejected.
 
-At open, the static reader derives one owning head per native row from the
-head IDs and posting memberships. It prefers the owner with fewer posting
-pages and breaks ties by head ordinal. The table uses one 32-bit ordinal per
-row and lives with the opened generation.
+At open, the static reader indexes the validated head IDs and posting
+memberships by native row. The first owner of each row has the fewest posting
+pages, with ties broken by head ordinal. This reverse table retains a `size_t`
+offset per row plus a final offset and a 32-bit head ordinal per placement.
 
-For an allow bitmap, the planner can resolve up to `max_check` allowed rows
-and select up to `internal_results` distinct owners. When those limits cover
-the entire bitmap, the search takes the selected heads and postings directly
-into the existing deduplication and top-k logic. It scores a selected head's
-row only when the same bitmap admits it. Searches whose owner selection
-exceeds either limit use bounded filter-aware BKT. Unfiltered searches use BKT.
+The allow bitmap is admitted for direct routing if it has at most `max_check`
+allowed rows and their preferred owners fit within `internal_results`. For
+larger preferred sets, ranked routing requires all distinct matching heads,
+including replicas, to fit within `max_check`. It scores each one once and
+starts with the `internal_results` preferred heads ordered by squared distance
+and head ordinal. A head uses a slot when it covers a still-uncovered allowed
+row. The closest remaining heads with new coverage fill the free slots, and
+selected head rows reuse the cached scores. Both routes use the existing
+visibility, posting-page and top-k rules. If allowed rows exceed `max_check`
+or a ranked plan would score more than `max_check` heads, the query takes the
+existing bounded filter-aware BKT route. Unfiltered searches use BKT.
 
 The provider limits
 materialized bytes, mapping rows, batch vectors and posting-buffer allocation
@@ -427,7 +432,8 @@ reuse. A near-head regression also excludes all head rows and allows only farthe
 posting rows, checking the exact top four across 64 queries with 64 head probes.
 An 8,192-head fixture covers the 4,096th checked leaf, subsequent graph and tree
 work, empty and posting-only masks, the 64-posting limit, and the resident member
-table's file-derived bound.
+table's file-derived bound. It also covers replacement of a redundant preferred
+slot by a closer replica and admission at 4,096 and 4,097 distinct matching heads.
 The Rust native tests build and reopen a real Tantivy attribute generation,
 then exercise Tantivy -> row filter -> native search across multiple files whose
 Tantivy document order differs from SPFresh's native ID order.
@@ -438,6 +444,20 @@ export VORTEX_SPFRESH_NATIVE=/absolute/new/spfresh-filter-native/build
 cargo test -p vortex-index-spfresh --features native
 cargo clippy -p vortex-index-spfresh --all-targets --all-features
 ```
+
+The wide-filter recall regression reuses the sealed 30,000-row SIFT generation
+and 24 query vectors at DuckLake snapshot 130, index revision 2.
+[DuckLake owner-boundary fixture](https://github.com/AstroVela/ducklake/pull/116)
+
+To extend its masks, sort the native rows by squared distance to the first
+query for the clustered layout. For the dispersed layout, sort by SHA-256 of
+the bytes `ranked-owner-spot-check:` followed by the four-byte little-endian
+row ordinal. Break ties by ordinal for both layouts. Keep the first row per
+preferred owner in each ordering independently. The regression uses the first
+4,096 clustered rows at query 22, the first 512 dispersed rows at query 6, and
+the first 4,096 dispersed rows at query 12, with zero-based query ordinals.
+Each result must reach Recall@10 0.8 against exact scoring of the same masked
+Float32 rows with 4,096 checks, 64 posting slots and 12 pages per posting.
 
 The existing native benchmark also accepts `bridge-filter` with a final
 `FILTER_STRIDE` argument: 1 allows all IDs, 10 allows every tenth ID, and 100

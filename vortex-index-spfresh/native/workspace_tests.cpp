@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "bridge.h"
+#include "inc/Core/SPANN/Index.h"
 
 #include <algorithm>
 #include <array>
@@ -407,6 +408,7 @@ struct RoutingFixture {
     static constexpr int32_t rows = heads + probes + 2;
     static constexpr int32_t pages = 12;
     static constexpr int32_t boundary_member = rows - 1;
+    static constexpr int32_t near_replica = probes + 2;
     static constexpr int32_t header_pages = (16 + heads * 12 + 4095) / 4096;
     std::filesystem::path path;
 
@@ -443,16 +445,19 @@ struct RoutingFixture {
         }
     }
 
-    void postings(bool alias_payload) const {
+    void postings(bool alias_payload, bool extra_replica = false) const {
         auto out = fixture_file(path / "postings.bin");
+        constexpr uint16_t extra_offset = (rows - heads) * 8;
         for (int32_t value : {heads, rows, 1, header_pages}) write_value(out, value);
         for (int32_t head = 0; head < heads; ++head) {
-            // 65 near postings and two copies of the last non-head row.
+            const bool replica = extra_replica && head == near_replica;
+            const bool covers_head_one = extra_replica && head == 2;
             const int32_t slot = head >= 1 && head <= probes + 1 ? head - 1
-                : (head == check - 1 || head == check ? probes + 1 : -1);
-            const int32_t count = alias_payload ? 2 : (slot >= 0 ? 1 : 0);
-            const bool crosses_page = !alias_payload && head == check - 1;
-            const uint16_t offset = crosses_page ? 4092 : (alias_payload || slot < 0 ? 0 : slot * 8);
+                : (head == check - 1 || head == check || replica ? probes + 1 : -1);
+            const int32_t count = alias_payload || covers_head_one ? 2 : (slot >= 0 ? 1 : 0);
+            const bool crosses_page = !alias_payload && (head == check - 1 || replica);
+            const uint16_t offset = crosses_page ? 4092 : covers_head_one ? extra_offset
+                : (alias_payload || slot < 0 ? 0 : slot * 8);
             write_value(out, int32_t(0));
             write_value(out, offset);
             write_value(out, count);
@@ -463,6 +468,12 @@ struct RoutingFixture {
         for (int32_t slot = 0; slot < rows - heads; ++slot) {
             write_value(out, heads + slot);
             write_value(out, static_cast<float>(slot) + 0.25F);
+        }
+        if (extra_replica) {
+            write_value(out, heads + 1);
+            write_value(out, 1.25F);
+            write_value(out, int32_t(1));
+            write_value(out, 1.0F);
         }
         out.seekp(header_pages * 4096 + 4092);
         write_value(out, boundary_member);
@@ -487,13 +498,13 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     constexpr auto pages = RoutingFixture::pages;
     constexpr auto probes = RoutingFixture::probes;
     // The boundary member is replicated in two lists, so it contributes two slots.
-    constexpr uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
+    uint64_t member_bytes = (rows - heads + 1) * sizeof(int32_t);
     const auto run = [&](void *handle, const std::vector<int32_t> &allowed,
                          std::array<int32_t, 4> expected,
-                         uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes) {
+                         uint32_t limit = RoutingFixture::check, uint32_t shortlist = RoutingFixture::probes,
+                         float query = 0) {
         std::vector<uint8_t> mask((rows + 7) / 8);
         for (auto row : allowed) mask[row / 8] |= uint8_t(1) << (row % 8);
-        const float query = 0;
         std::array<int32_t, 4> ids {};
         std::array<float, 4> distances {};
         char error[1024] = {};
@@ -504,19 +515,26 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
         for (size_t rank = 0; rank < ids.size() && ids[rank] >= 0; ++rank) {
             const auto id = ids[rank];
             const float value = id < heads ? static_cast<float>(id) : static_cast<float>(id - heads) + 0.25F;
-            require(distances[rank] == value * value, "Incorrect boundary candidate distance");
+            const float delta = value - query;
+            require(distances[rank] == delta * delta, "Incorrect boundary candidate distance");
         }
         const auto stats = vortex_spfresh_test_workspaces(handle);
         require(stats.checked_leaves + stats.direct_head_distances <= limit,
                 "Filtered search exceeded the head-check budget");
         require(stats.selected_postings <= shortlist && stats.posting_buffer_bytes == pages * 4096,
                 "Filtered routing changed the posting or page budget");
-        require(stats.posting_member_bytes == member_bytes && stats.posting_owner_bytes == rows * sizeof(int32_t),
+        const auto owner_bytes = (rows + 1) * sizeof(size_t) + heads * sizeof(int32_t) + member_bytes;
+        require(stats.posting_member_bytes == member_bytes && stats.posting_owner_bytes == owner_bytes,
                 "Routing metadata did not meet the posting and owner bounds");
         return stats;
     };
-    const auto with_far_heads = [&](std::vector<int32_t> allowed, uint32_t shortlist) {
-        for (int32_t head = heads - 128; allowed.size() <= shortlist; ++head) allowed.push_back(head);
+    const auto with_far_heads = [&](std::vector<int32_t> allowed, uint32_t row_limit) {
+        std::vector<bool> included(heads);
+        for (auto head : allowed) included[head] = true;
+        for (int32_t head = heads - row_limit; head < heads && allowed.size() <= row_limit; ++head) {
+            if (!included[head]) allowed.push_back(head);
+        }
+        require(allowed.size() > row_limit, "Fixture must exceed the allowed-row budget");
         return allowed;
     };
 
@@ -546,17 +564,34 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
                     exactly.posting_distances == probes && exactly.posting_pages == probes && !exactly.heads,
                 "64 distinct owners did not use the bounded direct route");
         posting_rows.push_back(heads + probes);
-        const auto over = run(handle.get(), posting_rows, top);
-        require(over.direct_heads == -1 && over.checked_leaves == check && over.selected_postings == probes,
-                "65 distinct owners did not use bounded BKT");
-        require(run(handle.get(), {}, {-1, -1, -1, -1}).checked_leaves == 0,
-                "Direct search reported stale BKT checks from the same handle");
+        posting_rows.push_back(probes + 1);
+        const auto ranked = run(handle.get(), posting_rows,
+                                {probes + 1, heads + probes, heads + probes - 1, heads + probes - 2},
+                                check, probes, probes + 1);
+        require(ranked.direct_heads == probes && ranked.checked_leaves == 0 && ranked.selected_postings == probes &&
+                    ranked.direct_head_distances == probes + 1,
+                "Ranked owners did not score each preferred head exactly once");
 
-        const auto at_boundary = run(handle.get(), with_far_heads({check - 1, check}, probes),
+        const auto tied = run(handle.get(), posting_rows, {heads + 33, heads + 32, heads + 34, heads + 31},
+                              check, probes, 33);
+        const auto& selected = static_cast<const SPTAG::SPANN::ExtraWorkSpace*>(tied.postings)->m_postingIDs;
+        require(selected.size() == probes && selected.back() == 1,
+                "The ranked owner cutoff did not break an equal-distance tie by head ordinal");
+
+        std::vector<int32_t> allowed_at_limit;
+        for (int32_t head = check; head < heads; ++head) allowed_at_limit.push_back(head);
+        const auto at_row_limit = run(handle.get(), allowed_at_limit, {check, check + 1, check + 2, check + 3});
+        require(at_row_limit.direct_heads == probes && at_row_limit.checked_leaves == 0 &&
+                    at_row_limit.direct_head_distances == check,
+                "An exact allowed-row budget did not admit all preferred head scores");
+
+        const auto at_boundary = run(handle.get(), with_far_heads({check - 1, check}, check),
                                      {check - 1, -1, -1, -1});
         require(at_boundary.direct_heads == -1 && at_boundary.checked_leaves == check &&
                     at_boundary.selected_postings == 1,
                 "BKT lost the last admitted tree leaf");
+        require(run(handle.get(), {}, {-1, -1, -1, -1}).checked_leaves == 0,
+                "Direct search reported stale BKT checks from the same handle");
         const auto small = run(handle.get(), with_far_heads({3, 4}, 4), {3, -1, -1, -1}, 4, 4);
         require(small.direct_heads == -1 && small.checked_leaves == 4 && small.selected_postings == 1,
                 "BKT exceeded the shortened initial tree budget");
@@ -570,10 +605,40 @@ void test_filtered_routing_budget(const std::filesystem::path &path) {
     fixture.graph(true);
     {
         auto handle = fixture.open();
-        const auto queued = run(handle.get(), with_far_heads({check - 3, check - 2, heads - 3, heads - 2, heads - 1}, probes),
+        const auto queued = run(handle.get(), with_far_heads({check - 3, check - 2, heads - 3, heads - 2, heads - 1}, check),
                                 {check - 3, heads - 3, heads - 2, -1});
         require(queued.direct_heads == -1 && queued.checked_leaves == check && queued.selected_postings == 0,
                 "BKT did not finish only the admitted graph neighbors at the cap");
+    }
+
+    // Head 2 already covers row 1. Reuse that redundant slot for the nearer
+    // replica of the boundary row, whose preferred posting is far away.
+    fixture.postings(false, true);
+    member_bytes += 2 * sizeof(int32_t);
+    {
+        auto handle = fixture.open();
+        constexpr auto member = RoutingFixture::boundary_member;
+        constexpr float query = float(probes + 1) + 0.25F;
+        std::vector<int32_t> allowed = {member};
+        for (int32_t head = 1; head <= probes; ++head) allowed.push_back(head);
+        const auto replica = run(handle.get(), allowed, {member, probes, probes - 1, probes - 2}, check, probes, query);
+        const auto& selected = static_cast<const SPTAG::SPANN::ExtraWorkSpace*>(replica.postings)->m_postingIDs;
+        require(replica.direct_head_distances == probes + 3 && replica.checked_leaves == 0 &&
+                    selected.size() == probes && selected.back() == RoutingFixture::near_replica &&
+                    std::find(selected.begin(), selected.end(), 1) == selected.end(),
+                "Ranked routing did not consider the closer replica");
+
+        for (int32_t head = probes + 1; head < check - 1; ++head) allowed.push_back(head);
+        const std::array<int32_t, 4> exact = {member, probes + 1, probes + 2, probes};
+        const auto full = run(handle.get(), allowed, exact, check, probes, query);
+        require(allowed.size() == check - 1 && full.direct_head_distances == check && full.checked_leaves == 0,
+                "Exactly MaxCheck distinct matching heads did not use ranked routing");
+
+        allowed.push_back(heads - 1);
+        const auto overflow = run(handle.get(), allowed, exact, check, probes, query);
+        require(allowed.size() == check && overflow.direct_heads == -1 && overflow.direct_head_distances == 0 &&
+                    overflow.checked_leaves > 0,
+                "An excess matching head did not select the bounded BKT route before scoring");
     }
 
     fixture.postings(true);
