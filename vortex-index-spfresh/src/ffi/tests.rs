@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +11,8 @@ use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use futures::future::BoxFuture;
+use futures::future::Either;
+use futures::future::select;
 use parking_lot::Mutex;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -25,14 +27,33 @@ use crate::SpFreshBundle;
 // Hold one real positional read. Other futures on the same source proceed.
 struct GatedReader {
     file: Arc<dyn VortexReadAt>,
-    next: Mutex<Option<oneshot::Receiver<()>>>,
+    next: Mutex<Option<HeldRead>>,
+}
+
+struct HeldRead {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 impl GatedReader {
-    fn gate(&self) -> oneshot::Sender<()> {
-        let (tx, rx) = oneshot::channel();
-        *self.next.lock() = Some(rx);
-        tx
+    fn gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, started) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *self.next.lock() = Some(HeldRead {
+            entered,
+            release: wait,
+        });
+        (started, release)
+    }
+}
+
+fn wait_for_posting(
+    entered: oneshot::Receiver<()>,
+    query: &mut (impl Future + Unpin),
+) -> VortexResult<()> {
+    match block_on(select(entered, query)) {
+        Either::Left((started, _)) => started.map_err(|_| vortex_err!("posting read was dropped")),
+        Either::Right(_) => Err(vortex_err!("query finished before its posting read")),
     }
 }
 
@@ -53,7 +74,9 @@ impl VortexReadAt for GatedReader {
         let file = Arc::clone(&self.file);
         async move {
             if let Some(gate) = gate {
-                gate.await
+                let _ = gate.entered.send(());
+                gate.release
+                    .await
                     .map_err(|_| vortex_err!("injected posting read failure"))?;
             }
             file.read_at(offset, length, alignment).await
@@ -95,12 +118,9 @@ fn pending_read_allows_another_query_and_releases_plan_on_cancel() -> VortexResu
     assert!(cold_reference[0].iter().all(|(id, _)| id % 2 == 0));
     assert_eq!(hot_reference[0][0], (14, 0.0));
 
-    let release = source.gate();
+    let (entered, release) = source.gate();
     let mut pending = Box::pin(cold());
-    assert!(matches!(
-        block_on(async { futures::poll!(&mut pending) }),
-        Poll::Pending
-    ));
+    wait_for_posting(entered, &mut pending)?;
     thread::scope(|scope| -> VortexResult<()> {
         let (done, finished) = mpsc::channel();
         scope.spawn(move || {
@@ -119,12 +139,9 @@ fn pending_read_allows_another_query_and_releases_plan_on_cancel() -> VortexResu
         Ok(())
     })?;
 
-    let release = source.gate();
+    let (entered, release) = source.gate();
     let mut cancelled = Box::pin(cold());
-    assert!(matches!(
-        block_on(async { futures::poll!(&mut cancelled) }),
-        Poll::Pending
-    ));
+    wait_for_posting(entered, &mut cancelled)?;
     drop(cancelled);
     assert!(release.send(()).is_err());
     // A cancelled waiter and an error after prepare may both be followed by another query.

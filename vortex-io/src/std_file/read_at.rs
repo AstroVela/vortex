@@ -113,9 +113,11 @@ impl VortexReadAt for FileReadAt {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         let file = Arc::clone(&self.file);
+        let handle = self.handle.clone();
         async move {
-            let metadata = file.metadata()?;
-            Ok(metadata.len())
+            handle
+                .spawn_blocking(move || Ok(file.metadata()?.len()))
+                .await
         }
         .boxed()
     }
@@ -220,6 +222,6 @@ fn read_file_batch(
     let bytes = storage.freeze();
     Ok(spans
         .into_iter()
-        .map(|(_, span)| BufferHandle::new_host(bytes.slice(span)))
+        .map(|(_, span)| BufferHandle::new_host(bytes.slice_with_alignment(span, alignment)))
         .collect::<Vec<_>>())
 }

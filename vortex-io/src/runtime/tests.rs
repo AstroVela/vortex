@@ -10,13 +10,19 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use tempfile::NamedTempFile;
 use vortex_array::buffer::BufferHandle;
+use vortex_array::memory::DefaultHostAllocator;
+use vortex_array::memory::HostAllocator;
+use vortex_array::memory::WritableHostBuffer;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 
 use crate::VortexReadAt;
 use crate::runtime::Task;
@@ -129,12 +135,126 @@ fn test_file_read_with_real_file_single_thread() {
 }
 
 #[test]
+fn file_size_uses_the_blocking_pool() -> VortexResult<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let file = NamedTempFile::new()?;
+        std::fs::write(file.path(), TEST_DATA)?;
+        let reader = FileReadAt::open(file.path(), TokioRuntime::current())?;
+        let (started, busy) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = gate.recv();
+        });
+        busy.await
+            .map_err(|_| vortex_err!("blocking worker did not start"))?;
+        let mut size = reader.size();
+        let first_poll = futures::poll!(&mut size);
+        drop(release);
+        worker.await.map_err(|err| vortex_err!("{err}"))?;
+        assert!(first_poll.is_pending());
+        assert_eq!(size.await?, TEST_DATA.len() as u64);
+        Ok(())
+    })
+}
+
+struct GatedReadAt {
+    data: ByteBuffer,
+    first: Mutex<Option<oneshot::Receiver<()>>>,
+    issued: AtomicUsize,
+}
+
+impl VortexReadAt for GatedReadAt {
+    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        self.data.size()
+    }
+
+    fn concurrency(&self) -> usize {
+        2
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        self.issued.fetch_add(1, Ordering::Relaxed);
+        let gate = self.first.lock().take();
+        let read = self.data.read_at(offset, length, alignment);
+        async move {
+            if let Some(wait) = gate {
+                wait.await.map_err(|_| vortex_err!("test read cancelled"))?;
+            }
+            read.await
+        }
+        .boxed()
+    }
+}
+
+#[test]
+fn batch_uses_available_slots_while_earlier_ranges_are_pending() -> VortexResult<()> {
+    futures::executor::block_on(async {
+        let (release, gate) = oneshot::channel();
+        let source = GatedReadAt {
+            data: ByteBuffer::from(TEST_DATA.to_vec()),
+            first: Mutex::new(Some(gate)),
+            issued: AtomicUsize::new(0),
+        };
+        let offsets = [2, 0, 1];
+        let mut batch = source.read_many(
+            offsets.map(|offset| (offset, 1)).to_vec(),
+            Alignment::of::<u8>(),
+            2,
+        );
+        assert!(futures::poll!(&mut batch).is_pending());
+        assert_eq!(source.issued.load(Ordering::Relaxed), offsets.len());
+        release
+            .send(())
+            .map_err(|()| vortex_err!("first read was dropped"))?;
+        for (range, buffer) in offsets.into_iter().zip(batch.await?) {
+            assert_eq!(
+                buffer.try_into_host()?.await?.as_slice(),
+                [TEST_DATA[range as usize]]
+            );
+        }
+
+        let (release, gate) = oneshot::channel();
+        *source.first.lock() = Some(gate);
+        let failing = source.read_many(
+            vec![(0, 1), (TEST_DATA.len() as u64, 1)],
+            Alignment::of::<u8>(),
+            2,
+        );
+        assert!(failing.now_or_never().is_some_and(|result| result.is_err()));
+        assert!(release.send(()).is_err());
+        Ok(())
+    })
+}
+
+#[derive(Debug)]
+struct PageAlignedAllocator;
+
+impl HostAllocator for PageAlignedAllocator {
+    fn allocate(&self, len: usize, alignment: Alignment) -> VortexResult<WritableHostBuffer> {
+        DefaultHostAllocator.allocate(len, alignment.max(Alignment::new(4096)))
+    }
+}
+
+#[test]
 fn test_file_batch_preserves_order_alignment_and_short_reads() -> VortexResult<()> {
     let file = NamedTempFile::new()?;
     std::fs::write(file.path(), TEST_DATA)?;
     block_on(|handle| {
         async move {
-            let reader = FileReadAt::open(file.path(), handle)?;
+            let reader = FileReadAt::open_with_allocator(
+                file.path(),
+                handle,
+                Arc::new(PageAlignedAllocator),
+            )?;
             let alignment = Alignment::new(64);
             let ranges = vec![(9, 3), (0, 2), (9, 3), (1, 0)];
             let result = reader.read_many(ranges, alignment, 3).await?;

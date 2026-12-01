@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::StreamExt;
-use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use futures::stream;
 use vortex_array::buffer::BufferHandle;
@@ -105,11 +104,16 @@ pub trait VortexReadAt: Send + Sync + 'static {
             if max_concurrency == 0 {
                 vortex_bail!("Range read concurrency must be positive");
             }
-            stream::iter(ranges)
-                .map(|(offset, len)| self.read_at(offset, len, alignment))
-                .buffered(self.concurrency().max(1).min(max_concurrency))
-                .try_collect()
-                .await
+            let mut buffers = vec![BufferHandle::new_host(ByteBuffer::empty()); ranges.len()];
+            let mut reads = stream::iter(ranges.into_iter().enumerate())
+                .map(|(index, (offset, len))| async move {
+                    (index, self.read_at(offset, len, alignment).await)
+                })
+                .buffer_unordered(self.concurrency().max(1).min(max_concurrency));
+            while let Some((index, result)) = reads.next().await {
+                buffers[index] = result?;
+            }
+            Ok(buffers)
         }
         .boxed()
     }

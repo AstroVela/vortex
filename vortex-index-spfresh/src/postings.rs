@@ -62,9 +62,8 @@ pub(crate) async fn read_postings(
         .iter()
         .map(|(range, _)| Ok((range.start, usize::try_from(range.end - range.start)?)))
         .collect::<VortexResult<Vec<_>>>()?;
-    let results = reader
-        .read_many(physical, Alignment::of::<f32>(), 32)
-        .await?;
+    let alignment = Alignment::of::<f32>();
+    let results = reader.read_many(physical, alignment, 32).await?;
     if results.len() != groups.len() {
         vortex_bail!("Wrong number of SPFresh posting buffers");
     }
@@ -78,7 +77,7 @@ pub(crate) async fn read_postings(
         for (ordinal, range) in &ordered[members] {
             let begin = usize::try_from(range.start - start)?;
             let end = usize::try_from(range.end - start)?;
-            buffers[*ordinal] = bytes.slice(begin..end);
+            buffers[*ordinal] = bytes.slice_with_alignment(begin..end, alignment);
         }
     }
     Ok(buffers)
@@ -118,8 +117,11 @@ mod tests {
             alignment: Alignment,
         ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
             self.reads.lock().push((offset, length));
-            self.bytes
-                .read_at(offset, length - usize::from(self.short), alignment)
+            self.bytes.read_at(
+                offset,
+                length - usize::from(self.short),
+                alignment.max(Alignment::new(64)),
+            )
         }
     }
 
