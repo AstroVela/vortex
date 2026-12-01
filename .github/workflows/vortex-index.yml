@@ -121,6 +121,22 @@ jobs:
       - name: Native parity, persistence and lifetime tests
         run: cargo test --locked -p vortex-index-spfresh --all-features
 
+      - name: Reject a core archive changed after SPFresh qualification
+        run: |
+          stale_sdk=$(mktemp -d)
+          for artifact in "$VORTEX_SPFRESH_NATIVE"/*; do
+            [[ "$artifact" == */libspfresh_core.a ]] || ln -s "$artifact" "$stale_sdk/"
+          done
+          cp "$VORTEX_SPFRESH_NATIVE/libspfresh_core.a" "$stale_sdk/"
+          printf 'int qualification_probe;\n' | cc -x c -c -o "$stale_sdk/probe.o" -
+          ar rcs "$stale_sdk/libspfresh_core.a" "$stale_sdk/probe.o"
+          if VORTEX_SPFRESH_NATIVE="$stale_sdk" cargo test --locked -p vortex-index-spfresh \
+              --all-features --no-run > "$stale_sdk/check.log" 2>&1; then
+            echo 'Cargo accepted a changed SPFresh core archive' >&2
+            exit 1
+          fi
+          grep -F 'SPFresh posting reader or core archive mismatch' "$stale_sdk/check.log"
+
       - name: Repeat native lifetime tests
         run: |
           for iteration in 1 2 3 4 5; do

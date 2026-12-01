@@ -25,7 +25,8 @@ Use a fresh build directory when changing the revision/patch. Cargo never fetche
 native sources. The patch disables dynamic/SPDK/RocksDB branches and the external
 delete-map load, makes NUMA optional, and fixes destruction of uninitialized
 datasets. The static SDK and bridge use the same checked positional reader.
-Cargo verifies its header against the copy compiled into the SDK archive.
+After CTest passes, the build records SHA-256 digests of the compiled reader header
+and the core archive. Cargo verifies both before linking.
 The patch also makes query-result ownership exception safe. Float atomic accumulation during construction uses a correctly sized
 OpenMP operation rather than a platform-dependent `long` cast; an ordinary native
 test checks neighboring data and concurrent increments. SIMD intrinsics have
