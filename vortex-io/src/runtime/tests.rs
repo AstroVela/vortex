@@ -8,6 +8,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -144,7 +145,7 @@ fn file_size_uses_the_blocking_pool() -> VortexResult<()> {
         std::fs::write(file.path(), TEST_DATA)?;
         let reader = FileReadAt::open(file.path(), TokioRuntime::current())?;
         let (started, busy) = oneshot::channel();
-        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (release, gate) = mpsc::channel::<()>();
         let worker = tokio::task::spawn_blocking(move || {
             let _ = started.send(());
             let _ = gate.recv();
