@@ -15,7 +15,7 @@ publish = false
 
 [features]
 default = []
-native = ["dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:vortex-array", "dep:vortex-session", "dep:tracing"]
+native = ["dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
 
 [dependencies]
 rand.workspace = true
@@ -31,6 +31,7 @@ vortex-array = { workspace = true, optional = true }
 vortex-buffer.workspace = true
 vortex-error.workspace = true
 vortex-index.workspace = true
+vortex-io = { workspace = true, optional = true }
 vortex-session = { workspace = true, optional = true }
 
 [build-dependencies]
@@ -39,6 +40,7 @@ cc = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+parking_lot.workspace = true
 divan.workspace = true
 vortex-fts = { path = "../vortex-fts" }
 futures = { workspace = true, features = ["executor"] }

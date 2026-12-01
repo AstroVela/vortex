@@ -6,16 +6,32 @@
 use std::ffi::CString;
 use std::ffi::c_char;
 use std::ffi::c_void;
+use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::LazyLock;
 
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_io::VortexReadAt;
+use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::current::CurrentThreadRuntime;
+use vortex_io::std_file::FileReadAt;
 
 use crate::SpFreshBuildOptions;
 use crate::SpFreshBundle;
+use crate::postings::PostingRange;
+use crate::postings::read_postings;
+
+#[repr(C)]
+struct PostingBuffer {
+    data: *const u8,
+    length: u64,
+}
 
 unsafe extern "C" {
     fn vortex_spfresh_build(
@@ -36,21 +52,31 @@ unsafe extern "C" {
         handle: *mut *mut c_void,
         error: *mut c_char,
     ) -> i32;
-    fn vortex_spfresh_search_filtered(
+    fn vortex_spfresh_prepare(
         handle: *mut c_void,
-        queries: *const f32,
+        query: *const f32,
         dimension: u32,
-        count: u32,
         k: u32,
         max_check: u32,
-        internal_results: u32,
-        search_pages: u32,
+        probes: u32,
+        pages: u32,
         allowed: *const u8,
         allowed_bytes: u32,
+        plan: *mut *mut c_void,
+        ranges: *mut *const PostingRange,
+        count: *mut u32,
+        error: *mut c_char,
+    ) -> i32;
+    fn vortex_spfresh_score(
+        plan: *mut c_void,
+        buffers: *const PostingBuffer,
+        count: u32,
+        k: u32,
         ids: *mut i32,
         distances: *mut f32,
         error: *mut c_char,
     ) -> i32;
+    fn vortex_spfresh_free_plan(plan: *mut c_void);
     fn vortex_spfresh_search_heads(
         handle: *mut c_void,
         query: *const f32,
@@ -63,15 +89,42 @@ unsafe extern "C" {
     fn vortex_spfresh_close(handle: *mut c_void);
 }
 
-#[derive(Debug)]
 pub(crate) struct Native {
     handle: NonNull<c_void>,
     bundle: SpFreshBundle,
+    postings: Arc<dyn VortexReadAt>,
+    posting_bytes: u64,
 }
 
-// SAFETY: the C++ bridge serializes all entrypoints with a process-wide mutex and
+impl fmt::Debug for Native {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Native")
+            .field("bundle", &self.bundle)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Prepared<'a> {
+    native: &'a Native,
+    plan: NonNull<c_void>,
+    ranges: Vec<PostingRange>,
+    k: u32,
+}
+
+// SAFETY: the plan contains owned data, no TLS, and a handle kept alive by native.
+// Scoring takes exclusive ownership. A pending plan can be dropped on any thread.
+unsafe impl Send for Prepared<'_> {}
+
+impl Drop for Prepared<'_> {
+    fn drop(&mut self) {
+        // SAFETY: prepare transferred this plan exactly once. Its originating handle is live.
+        unsafe { vortex_spfresh_free_plan(self.plan.as_ptr()) };
+    }
+}
+
+// SAFETY: the C++ bridge serializes handle access during its CPU phases and
 // detaches handle-owned workspaces from upstream TLS at every call boundary.
-// Synchronous IO leaves no outstanding tasks or owner-thread affinity.
+// Posting reads use an independent Send + Sync source. CPU calls have no thread affinity.
 unsafe impl Send for Native {}
 // SAFETY: shared Rust access only invokes those serialized C++ entrypoints. Drop
 // requires exclusive ownership, so no call can race handle destruction.
@@ -125,6 +178,13 @@ impl Native {
 
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
         bundle.validate()?;
+        // FileReadAt dispatches positional reads onto the blocking IO pool, independently
+        // of the executor polling the provider future. Its weak handle needs a live owner.
+        static IO_RUNTIME: LazyLock<CurrentThreadRuntime> =
+            LazyLock::new(CurrentThreadRuntime::new);
+        let posting_path = root.join("postings.bin");
+        let posting_bytes = std::fs::metadata(&posting_path)?.len();
+        let postings = Arc::new(FileReadAt::open(posting_path, IO_RUNTIME.handle())?);
         let path = CString::new(root.as_os_str().as_bytes()).map_err(|err| vortex_err!("{err}"))?;
         let mut error = [0u8; 1024];
         let mut handle = std::ptr::null_mut();
@@ -144,6 +204,8 @@ impl Native {
         Ok(Self {
             handle: NonNull::new(handle).ok_or_else(|| vortex_err!("Null SPFresh handle"))?,
             bundle,
+            postings,
+            posting_bytes,
         })
     }
 
@@ -191,7 +253,7 @@ impl Native {
     }
 
     #[cfg(test)]
-    pub(crate) fn search(
+    pub(crate) async fn search(
         &self,
         queries: &[f32],
         k: u32,
@@ -200,71 +262,127 @@ impl Native {
         search_pages: u32,
     ) -> VortexResult<Vec<Vec<(u32, f32)>>> {
         self.search_filtered(queries, k, max_check, internal_results, search_pages, None)
+            .await
     }
 
-    pub(crate) fn search_filtered(
+    pub(crate) async fn search_filtered(
         &self,
         queries: &[f32],
         k: u32,
         max_check: u32,
-        internal_results: u32,
-        search_pages: u32,
+        probes: u32,
+        pages: u32,
         allowed: Option<&[u8]>,
     ) -> VortexResult<Vec<Vec<(u32, f32)>>> {
-        if allowed.is_some_and(|mask| mask.len() != (self.bundle.rows as usize).div_ceil(8)) {
-            vortex_bail!("Invalid SPFresh allowed-ID bitmap length");
-        }
-        if queries.is_empty()
-            || !queries.len().is_multiple_of(self.bundle.dimension as usize)
-            || k == 0
-            || k > self.bundle.rows
-        {
+        let dimension = self.bundle.dimension as usize;
+        if queries.is_empty() || !queries.len().is_multiple_of(dimension) {
             vortex_bail!("Invalid native query shape");
         }
-        let count = u32::try_from(queries.len() / self.bundle.dimension as usize)
-            .map_err(|err| vortex_err!("SPFresh batch size: {err}"))?;
-        let len = (count as usize)
-            .checked_mul(k as usize)
-            .ok_or_else(|| vortex_err!("SPFresh result size overflow"))?;
-        let mut ids = vec![-1i32; len];
-        let mut distances = vec![0f32; len];
+        let mut hits = Vec::with_capacity(queries.len() / dimension);
+        for query in queries.chunks_exact(dimension) {
+            let plan = self.prepare(query, k, max_check, probes, pages, allowed)?;
+            let buffers =
+                read_postings(self.postings.as_ref(), self.posting_bytes, &plan.ranges).await?;
+            hits.push(plan.score(&buffers)?);
+        }
+        Ok(hits)
+    }
+
+    fn prepare(
+        &self,
+        query: &[f32],
+        k: u32,
+        max_check: u32,
+        probes: u32,
+        pages: u32,
+        allowed: Option<&[u8]>,
+    ) -> VortexResult<Prepared<'_>> {
+        if query.len() != self.bundle.dimension as usize
+            || allowed.is_some_and(|mask| mask.len() != self.bundle.rows.div_ceil(8) as usize)
+        {
+            vortex_bail!("Invalid native query or bitmap length");
+        }
         let mut error = [0u8; 1024];
-        // SAFETY: the handle is live, input length is count*dimension, both output
-        // arrays have count*k elements, and the error buffer has exactly 1024 bytes.
-        // The optional mask has ceil(rows/8) bytes and lives until this call returns.
+        let mut raw = std::ptr::null_mut();
+        let mut ranges = std::ptr::null();
+        let mut count = 0;
+        // SAFETY: input lengths match the declared shape. C++ copies the query and bitmap.
+        // All writable outputs and the 1024-byte error buffer live for the call.
         let code = unsafe {
-            vortex_spfresh_search_filtered(
+            vortex_spfresh_prepare(
                 self.handle.as_ptr(),
-                queries.as_ptr(),
+                query.as_ptr(),
                 self.bundle.dimension,
-                count,
                 k,
                 max_check,
-                internal_results,
-                search_pages,
-                allowed.map_or(std::ptr::null(), |mask| mask.as_ptr()),
+                probes,
+                pages,
+                allowed.map_or(std::ptr::null(), |m| m.as_ptr()),
                 allowed.map_or(0, |_| self.bundle.rows.div_ceil(8)),
+                &raw mut raw,
+                &raw mut ranges,
+                &raw mut count,
+                error.as_mut_ptr().cast(),
+            )
+        };
+        result(code, &error)?;
+        let mut plan = Prepared {
+            native: self,
+            plan: NonNull::new(raw).ok_or_else(|| vortex_err!("Null SPFresh plan"))?,
+            k,
+            ranges: Vec::new(),
+        };
+        if count > probes || (count != 0 && ranges.is_null()) {
+            vortex_bail!("Invalid SPFresh plan range count");
+        }
+        if count != 0 {
+            // SAFETY: the live native plan owns count contiguous initialized range descriptors.
+            plan.ranges = unsafe { std::slice::from_raw_parts(ranges, count as usize) }.to_vec();
+        }
+        Ok(plan)
+    }
+}
+
+impl Prepared<'_> {
+    fn score(self, buffers: &[ByteBuffer]) -> VortexResult<Vec<(u32, f32)>> {
+        if buffers.len() != self.ranges.len() {
+            vortex_bail!("SPFresh plan buffer count mismatch");
+        }
+        let buffers: Vec<_> = buffers
+            .iter()
+            .map(|bytes| PostingBuffer {
+                data: bytes.as_ptr(),
+                length: bytes.len() as u64,
+            })
+            .collect();
+        let count = u32::try_from(buffers.len())?;
+        let mut ids = vec![-1; self.k as usize];
+        let mut distances = vec![0.0; self.k as usize];
+        let mut error = [0u8; 1024];
+        // SAFETY: this call consumes a live plan once. Buffer handles retain the backing bytes
+        // through the call. C++ checks each length and alignment before reading any records.
+        // Both result arrays hold k elements. The native scorer retains no supplied pointer.
+        let code = unsafe {
+            vortex_spfresh_score(
+                self.plan.as_ptr(),
+                buffers.as_ptr(),
+                count,
+                self.k,
                 ids.as_mut_ptr(),
                 distances.as_mut_ptr(),
                 error.as_mut_ptr().cast(),
             )
         };
         result(code, &error)?;
-        ids.chunks_exact(k as usize)
-            .zip(distances.chunks_exact(k as usize))
-            .map(|(ids, distances)| {
-                ids.iter()
-                    .zip(distances)
-                    .filter(|(id, _)| **id != -1)
-                    .map(|(id, distance)| {
-                        let id = u32::try_from(*id)
-                            .map_err(|err| vortex_err!("Invalid native ID: {err}"))?;
-                        if id >= self.bundle.rows || !distance.is_finite() || *distance < 0.0 {
-                            vortex_bail!("Invalid SPFresh native result");
-                        }
-                        Ok((id, *distance))
-                    })
-                    .collect()
+        ids.into_iter()
+            .zip(distances)
+            .filter(|&(id, _)| id != -1)
+            .map(|(id, distance)| {
+                let id = u32::try_from(id)?;
+                if id >= self.native.bundle.rows || !distance.is_finite() || distance < 0.0 {
+                    vortex_bail!("Invalid SPFresh native result");
+                }
+                Ok((id, distance))
             })
             .collect()
     }
@@ -277,3 +395,6 @@ impl Drop for Native {
         unsafe { vortex_spfresh_close(self.handle.as_ptr()) };
     }
 }
+
+#[cfg(test)]
+mod tests;

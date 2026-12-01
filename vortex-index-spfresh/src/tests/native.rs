@@ -350,7 +350,7 @@ fn native_parity_batch_flat_recall_and_multifile_take(materialized: bool) -> Vor
             .iter()
             .flat_map(|query| query.iter().copied())
             .collect::<Vec<_>>();
-        let native = raw.search(&flat_queries, 10, 4096, 64, 12)?;
+        let native = raw.search(&flat_queries, 10, 4096, 64, 12).await?;
         drop(raw);
         fs::remove_dir_all(root.join("native"))?;
         fs::remove_file(root.join("input.bin"))?;

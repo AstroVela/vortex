@@ -24,10 +24,12 @@ The explicit build script fetches SPFresh/SPFresh revision
 Use a fresh build directory when changing the revision/patch. Cargo never fetches
 native sources. The patch disables dynamic/SPDK/RocksDB branches and the external
 delete-map load, makes NUMA optional, and fixes destruction of uninitialized
-datasets. The static SDK and bridge use the same checked positional reader.
-After CTest passes, the build records SHA-256 digests of the compiled reader header
-and the core archive. Cargo verifies both before linking.
-The patch also makes query-result ownership exception safe. Float atomic accumulation during construction uses a correctly sized
+datasets. The static SDK and synchronous bridge use the same checked positional
+reader. After CTest passes, the build records SHA-256 digests of the compiled
+reader header and core archive. Cargo verifies both before linking. The bridge
+exposes CPU routing and scoring separately and checks posting extents before use.
+The patch also makes query-result ownership exception safe. Float atomic
+accumulation during construction uses a correctly sized
 OpenMP operation rather than a platform-dependent `long` cast; an ordinary native
 test checks neighboring data and concurrent increments. SIMD intrinsics have
 per-function ISA targets; dispatch checks CPU and OS
@@ -204,10 +206,8 @@ bundle's page limit. Explicit JSON must specify exactly:
 ```
 
 Require k <= internal_results <= 4096, internal_results <= max_check <= 1048576,
-and search_pages == the bundle page limit. Posting reads are truncated by the
-bundle page limit when the index is opened; in this static path a smaller
-per-query search_pages would shrink the native read buffers without reducing
-IO, so values below the page limit are rejected.
+and search_pages == the bundle page limit. The builder fixes this page limit
+when writing the directory. Each planned extent must fit the published limit.
 
 At open, the static reader indexes the validated head IDs and posting
 memberships by native row. The first owner of each row has the fewest posting
@@ -231,42 +231,33 @@ materialized bytes, mapping rows, batch vectors and posting-buffer allocation
 separately. Those are not a total native RSS limit or global disk quota. Each
 handle costs a full artifact copy and retains its own in-memory head index,
 row map, and at most one SPANN/BKT search workspace pair after a successful call.
-Posting-buffer limits bound that pair's posting buffers, not its BKT/hash overhead
-or the combined retained memory of all open handles.
+The posting budget bounds the bytes of one pending query vector. Concurrent
+queries have independent plans and buffers. Head-index and deduplication memory
+are owned by the handle.
 
-Open/import/search are **blocking**, despite common async trait signatures.
-Run them on blocking workers. The bridge serializes all native calls across
-handles. Search temporarily lends the owning handle's workspace pair to the
-current thread, then detaches it from upstream's shared Float32 TLS at return.
-Unchanged options reuse the pair; changes to max_check or internal_results
-discard it before searching, since upstream does not resize existing buffers.
-Failed native searches discard borrowed workspaces. Dimension, page limit and
-hash configuration cannot change on an opened handle. No global pointer-keyed
-cache or worker-specific copies survive handle destruction, even on another
-thread; a handle can migrate between serialized synchronous worker calls.
-Posting reads are synchronous; there are no outstanding native IO tasks when a
-call returns. This conservative
-version favors isolation over concurrent throughput. Open and build calls still
-clear their temporary upstream workspaces at both call boundaries.
-Do not link another incompatible SPTAG build into the same process.
+Opening, importing and native CPU phases are blocking. The raw provider awaits
+posting I/O outside the process-wide native mutex. Each CPU call detaches its
+handle's workspaces from upstream TLS before returning. Another caller can use
+the same handle with different routing budgets while a read is pending.
 
 ### Planned posting reads
 
-After head routing, the static Float32 reader submits the selected postings as
-one batch per query vector. A request carries a page-aligned file offset, page
-length and destination in the query workspace. The reader validates every
-extent, sorts by offset and combines overlapping or adjacent ranges up to
-1 MiB per merged read, subject to the OS limit on iovecs per syscall.
-A vectored read writes each distinct file byte directly into a probe's existing
-workspace buffer. Shared bytes are then copied to the other probes that need
-them. The query's posting-buffer budget covers all posting payload storage.
-Each destination retains its original probe position, so scoring and deduplication
-run in probe order. A failed batch aborts the query before any posting is scored.
+1. `vortex_spfresh_prepare` copies one query and its filter, routes to heads,
+   and returns an owned plan with its head-result heap, deduplication seeds and
+   4096-byte-page extents in probe order. The plan retains its originating
+   handle through the Rust borrow. TLS retains no borrowed input or data pages.
+2. Rust submits positional reads through `VortexReadAt` on the private file.
+   It coalesces overlapping and adjacent extents up to 1 MiB, leaves gaps unread,
+   and restores probe order with shared slices. Within one query the number
+   of outstanding reads is limited by the source concurrency and a cap of 32.
+3. `vortex_spfresh_score` checks the count, lengths and alignment before reading
+   any posting buffer. It restores deduplication state, applies the owned filter
+   and scores in probe order. Dropping a pending Rust future destroys its
+   plan. An already-dispatched OS read owns its descriptor and buffer until it
+   returns. Synchronous C callers use the same prepare and score functions.
 
-The local implementation uses positional reads on one read-only descriptor
-for the immutable lease. Replacing its path cannot redirect an open handle.
-Provider open still materializes and validates the generation and constructs the
-routing tables. This release also holds the native lock during local posting IO.
+Open still materializes and validates the generation and constructs its
+routing tables. Replacing the file path cannot redirect an open descriptor.
 The earlier mmap implementation's measurements are archived in the
 [posting view benchmark](POSTING_VIEW_BENCHMARK.md).
 
@@ -372,8 +363,8 @@ SPFresh retains a separate vector generation on the identical source snapshot.
 The provider converts allowed physical addresses to a dense native-ID bitmap
 once per batch, using this generation's validated `rows.bin` mapping. This takes
 O(index rows × row-filter lookup) time and ceil(rows / 8) temporary bytes.
-An empty intersection returns no hits after validating the request. The C ABI
-borrows the bitmap only for the synchronous call. Unrestricted calls use no mask.
+An empty intersection returns no hits after validating the request. Each
+pending filtered plan owns a copy of its bitmap. Unrestricted plans use no mask.
 
 For the raw Float32 backend, BKT admits a head into the shortlist when its
 translated head row or a member of its posting is allowed. Other centroids
