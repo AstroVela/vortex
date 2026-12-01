@@ -36,4 +36,10 @@ ctest --test-dir "$root/build" --output-on-failure
 for stamp in revision patch-sha256 source zstd-library; do
     cp "$root/build/$stamp.expected" "$root/build/$stamp.txt"
 done
+# An incremental CMake build can replace the archive without re-running this qualification.
+posting_hashes=$(cd "$root/build" && sha256sum inputs/posting_io.h libspfresh_core.a | cut -d ' ' -f 1)
+posting_stamp=$(mktemp "$root/build/posting-reader.XXXXXXXX")
+printf '%s\n' "$posting_hashes" > "$posting_stamp"
+chmod --reference="$root/build/patch-sha256.txt" "$posting_stamp"
+mv "$posting_stamp" "$root/build/posting-reader.sha256"
 printf '\nexport VORTEX_SPFRESH_NATIVE=%q\n' "$root/build"

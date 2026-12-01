@@ -24,9 +24,10 @@ The explicit build script fetches SPFresh/SPFresh revision
 Use a fresh build directory when changing the revision/patch. Cargo never fetches
 native sources. The patch disables dynamic/SPDK/RocksDB branches and the external
 delete-map load, makes NUMA optional, and fixes destruction of uninitialized
-datasets. It selects upstream's checked synchronous posting reader (the AIO
-completion path ignores read errors) and makes query-result ownership exception
-safe. Float atomic accumulation during construction uses a correctly sized
+datasets. The static SDK and bridge use the same checked positional reader.
+After CTest passes, the build records SHA-256 digests of the compiled reader header
+and the core archive. Cargo verifies both before linking.
+The patch also makes query-result ownership exception safe. Float atomic accumulation during construction uses a correctly sized
 OpenMP operation rather than a platform-dependent `long` cast; an ordinary native
 test checks neighboring data and concurrent increments. SIMD intrinsics have
 per-function ISA targets; dispatch checks CPU and OS
@@ -249,41 +250,25 @@ version favors isolation over concurrent throughput. Open and build calls still
 clear their temporary upstream workspaces at both call boundaries.
 Do not link another incompatible SPTAG build into the same process.
 
-### Read-Only Posting Views
+### Planned posting reads
 
-The static bridge maps the private lease's posting file with `PROT_READ` and
-processes uncompressed, non-delta, non-rearranged postings directly from bounded
-views. It does not copy each posting into the query's page buffer. A file-size
-check before each view detects sequential truncation, preserving ordinary IO
-failure behavior without touching a truncated map. The owning
-native reader keeps the mapping alive until close; no view is retained in TLS,
-query results or a global cache. A mapped reader's copying fallback uses those
-same mapped bytes, not a second path-based open. Extent/alignment errors fail
-before processing. Writable delta decoding and truth diagnostics keep copying
-into their existing workspace buffers. This does not expand the frozen bundle
-format contract or remove its structural/checksum validation.
+After head routing, the static Float32 reader submits the selected postings as
+one batch per query vector. A request carries a page-aligned file offset, page
+length and destination in the query workspace. The reader validates every
+extent, sorts by offset and combines overlapping or adjacent ranges up to
+1 MiB per merged read, subject to the OS limit on iovecs per syscall.
+A vectored read writes each distinct file byte directly into a probe's existing
+workspace buffer. Shared bytes are then copied to the other probes that need
+them. The query's posting-buffer budget covers all posting payload storage.
+Each destination retains its original probe position, so scoring and deduplication
+run in probe order. A failed batch aborts the query before any posting is scored.
 
-`VORTEX_SPFRESH_POSTING_VIEW=0` selects the original checked synchronous file
-reader for new handles; `1` or an unset variable selects posting views. Other
-values fail open. This process-level qualification/rollback switch is captured
-at native open, not read per query. Do not change the process environment while
-other threads are opening handles. It is independent of SQL's validation mode:
-strict validation remains the default, and snapshot reuse still requires an
-explicit SQL opt-in.
-
-Whole-file mappings reserve address space and touched file-backed pages count
-toward RSS, even though they use the OS page cache rather than a second anonymous
-copy. Materialization and posting-buffer budgets are unchanged; they are not
-total RSS limits. Workspace buffers are retained for the copying fallback.
-Mapping failure is an open error; select the copying reader before opening to
-roll back. A posting file must not be rewritten or truncated while mapped:
-`MAP_PRIVATE` is not a snapshot of mutable files, and concurrent truncation
-after the size check can still fault.
-The provider already requires an owner-managed, immutable private lease.
-
-[Posting view qualification](POSTING_VIEW_BENCHMARK.md) records same-binary
-SIFT100K/SIFT1M Native, Provider and prepared SQL A/B results, file-backed RSS,
-copying rollback and the explicitly benchmark-only SIFT1M SQL cache budget.
+The local implementation uses positional reads on one read-only descriptor
+for the immutable lease. Replacing its path cannot redirect an open handle.
+Provider open still materializes and validates the generation and constructs the
+routing tables. This release also holds the native lock during local posting IO.
+The earlier mmap implementation's measurements are archived in the
+[posting view benchmark](POSTING_VIEW_BENCHMARK.md).
 
 Artifacts and their producer remain trusted: checksums and structural checks
 are not authentication or a sandbox for upstream C++ parsers. Scratch directories
@@ -292,7 +277,7 @@ Crash-left scratch cleanup belongs to the owner, not this provider.
 
 ## Qualification
 
-Native tests build actual indexes, compare C ABI IDs/distances to mapped provider
+Native tests build actual indexes, compare C ABI IDs/distances to row-mapped provider
 results, check recall against FlatIndex, and use ranked addresses to retrieve
 rows from two Vortex files. They exercise independent build/read processes after
 deleting original native inputs, multiple handles with changing probe counts,
@@ -305,11 +290,11 @@ Native workspace tests verify actual retention and reuse, isolation between
 different dimensions/page limits, increasing/decreasing capacity options with
 fresh-open parity, partial-batch error cleanup, thread migration, concurrent
 serialized calls, cross-thread destruction and complete workspace release.
-Native posting tests verify multi-page zero-copy processing with counted view
-and copying calls, exact IDs/distances against the original reader, bounded
-views, nonblocking rejection of non-regular files, path replacement with an
-already-owned mapping, reader cleanup/reinitialization, invalid extents and
-alignment, native open-toggle parity, and writable/diagnostic copying fallback.
+Native posting tests compare batched multi-page reads with independent positional
+reads and check the public bridge's all-probe top-k against brute force. They
+record physical extents for overlapping, duplicate, adjacent and disjoint requests.
+They exercise descriptor lifetime, truncation, invalid bounds and alignment and
+verify that read failures stop scoring.
 These are ordinary tests; no new sanitizer setup is required.
 This is correctness qualification, not a large-scale latency/recall benchmark
 or NVMe/SPDK qualification.
@@ -392,9 +377,9 @@ borrows the bitmap only for the synchronous call. Unrestricted calls use no mask
 
 For the raw Float32 backend, BKT admits a head into the shortlist when its
 translated head row or a member of its posting is allowed. Other centroids
-can still guide tree and graph traversal. Both mapped and copying posting paths
-check the row bitmap before deduplication, vector decoding and distance
-calculation. A scope guard clears the borrowed row bitmap on success and failure,
+can still guide tree and graph traversal. Posting scoring checks the row bitmap
+before deduplication, vector decoding and distance calculation. A scope guard clears the
+borrowed row bitmap on success and failure,
 including retained workspaces. `vortex_spfresh_search_filtered` takes exactly
 ceil(rows / 8) bytes with unused high bits zero, or null/zero for unrestricted
 search.
@@ -426,9 +411,8 @@ queries can return fewer than k hits or miss nearer matching rows in unvisited
 postings. Static generations remain snapshot-bound.
 
 The native patch changed, so build in a **new** native directory before enabling
-`native`. Tests in `workspace_tests.cpp` cover mapped/copying paths, rejected
-nearest neighbors, empty/singleton masks, malformed bitmap lengths and workspace
-reuse. A near-head regression also excludes all head rows and allows only farther
+`native`. Tests in `workspace_tests.cpp` cover rejected nearest neighbors, empty/singleton
+masks, malformed bitmap lengths and workspace reuse. A near-head regression also excludes all head rows and allows only farther
 posting rows, checking the exact top four across 64 queries with 64 head probes.
 An 8,192-head fixture covers the 4,096th checked leaf, subsequent graph and tree
 work, empty and posting-only masks, the 64-posting limit, and the resident member

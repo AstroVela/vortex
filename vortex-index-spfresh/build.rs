@@ -8,6 +8,8 @@ use std::error::Error;
 #[cfg(feature = "native")]
 use std::fs;
 #[cfg(feature = "native")]
+use std::path::Path;
+#[cfg(feature = "native")]
 use std::path::PathBuf;
 #[cfg(feature = "native")]
 use std::process::Command;
@@ -16,6 +18,12 @@ use std::process::Command;
 use sha2::Digest;
 #[cfg(feature = "native")]
 use sha2::Sha256;
+
+#[cfg(feature = "native")]
+fn sha256(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(base16ct::lower::encode_string(&Sha256::digest(bytes)))
+}
 
 #[cfg(not(feature = "native"))]
 fn main() {}
@@ -37,10 +45,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if revision.trim() != "5893eb61ee3b18610b6b00f1939be7dae1af8904" {
         return Err("SPFresh source revision mismatch; rebuild native libraries".into());
     }
-    let patch_hash =
-        base16ct::lower::encode_string(&Sha256::digest(fs::read("native/static-only.patch")?));
+    let patch_hash = sha256("native/static-only.patch")?;
     if fs::read_to_string(build.join("patch-sha256.txt"))?.trim() != patch_hash {
         return Err("SPFresh patch mismatch; rebuild native libraries".into());
+    }
+    let qualified = fs::read_to_string(build.join("posting-reader.sha256"))?;
+    let reader_hash = sha256("native/posting_io.h")?;
+    let archive_hash = sha256(build.join("libspfresh_core.a"))?;
+    if !qualified
+        .lines()
+        .eq([reader_hash.as_str(), archive_hash.as_str()])
+    {
+        return Err(
+            "SPFresh posting reader or core archive mismatch; rebuild native libraries".into(),
+        );
     }
     let source = fs::read_to_string(build.join("source.txt"))?;
     for (args, expected) in [
@@ -73,6 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "revision.txt",
         "patch-sha256.txt",
         "source.txt",
+        "posting-reader.sha256",
         "zstd-library.txt",
         "libspfresh_core.a",
         "libspfresh_distance.a",
