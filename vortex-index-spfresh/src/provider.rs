@@ -41,6 +41,7 @@ use crate::bundle::ROWS;
 use crate::bundle::validate_metadata;
 use crate::bundle::validate_rows;
 use crate::ffi::Native;
+use crate::ffi::RawIndex;
 use crate::rabitq::QuantizedIndex;
 use crate::rabitq::RaBitQErrorBound;
 use crate::rabitq::SIDECAR;
@@ -173,16 +174,18 @@ impl IndexProvider for SpFreshProvider {
         validate_rows(metadata, bundle, &rows)?;
         let root = lease.path().join("spfresh/native");
         validate::native_files(&root, bundle)?;
-        let quantized = descriptor
-            .rabitq
-            .map(|_| QuantizedIndex::open(&root, &lease.path().join(SIDECAR), bundle))
-            .transpose()?;
-        let native = Native::open(&root, bundle)?;
+        let backend = if descriptor.rabitq.is_some() {
+            SearchBackend::RaBitQ {
+                heads: Native::open(&root, bundle)?,
+                index: QuantizedIndex::open(&root, &lease.path().join(SIDECAR), bundle)?,
+            }
+        } else {
+            SearchBackend::Raw(RawIndex::open(&root, bundle)?)
+        };
         let dimension = NonZeroUsize::new(bundle.dimension as usize)
             .ok_or_else(|| vortex_err!("Zero SPFresh dimension"))?;
         Ok(Arc::new(SpFreshIndex {
-            native,
-            quantized,
+            backend,
             _lease: lease,
             metadata: metadata.clone(),
             bundle,
@@ -236,10 +239,18 @@ fn validate_inventory(metadata: &IndexMetadata, limits: SpFreshLimits) -> Vortex
 }
 
 #[derive(Debug)]
+enum SearchBackend {
+    Raw(RawIndex),
+    RaBitQ {
+        heads: Native,
+        index: QuantizedIndex,
+    },
+}
+
+#[derive(Debug)]
 struct SpFreshIndex {
     // Rust drops fields in declaration order: close native IO before releasing files.
-    native: Native,
-    quantized: Option<QuantizedIndex>,
+    backend: SearchBackend,
     _lease: Box<dyn LocalArtifactLease>,
     metadata: IndexMetadata,
     bundle: SpFreshBundle,
@@ -298,13 +309,14 @@ impl SpFreshIndex {
         {
             vortex_bail!("Invalid SPFresh native query options");
         }
-        if native.rabitq.is_some() && self.quantized.is_none() {
+        let raw = matches!(self.backend, SearchBackend::Raw(_));
+        if native.rabitq.is_some() && raw {
             vortex_bail!("RaBitQ query options require a quantized generation");
         }
         native.rabitq.unwrap_or_default().validate()?;
         // Each selected extent fits the sealed page limit. Bound the full plan before routing.
         let pages = u64::from(self.bundle.posting_page_limit);
-        if self.quantized.is_none()
+        if raw
             && pages * u64::from(native.internal_results) * 4096
                 > self.limits.max_posting_buffer_bytes
         {
@@ -328,33 +340,36 @@ impl SpFreshIndex {
         options: QueryOptions,
         filter: &RowFilter,
     ) -> VortexResult<Vec<Vec<SearchHit>>> {
-        if let Some(quantized) = &self.quantized {
-            return queries
-                .chunks_exact(self.spec.dimension.get())
-                .map(|query| {
-                    let heads = self.native.search_heads(
-                        query,
-                        options.max_check,
-                        options.internal_results,
-                    )?;
-                    let (hits, stats) = quantized.search(
-                        query,
-                        &heads,
-                        &self.rows,
-                        filter,
-                        k as usize,
-                        options.rabitq.unwrap_or_default(),
-                    )?;
-                    tracing::debug!(
-                        scanned_vectors = stats.scanned,
-                        reranked_vectors = stats.reranked,
-                        original_vector_bytes = stats.original_bytes,
-                        "SPFresh RaBitQ refinement"
-                    );
-                    Ok(hits)
-                })
-                .collect();
-        }
+        let raw = match &self.backend {
+            SearchBackend::Raw(raw) => raw,
+            SearchBackend::RaBitQ { heads, index } => {
+                return queries
+                    .chunks_exact(self.spec.dimension.get())
+                    .map(|query| {
+                        let heads = heads.search_heads(
+                            query,
+                            options.max_check,
+                            options.internal_results,
+                        )?;
+                        let (hits, stats) = index.search(
+                            query,
+                            &heads,
+                            &self.rows,
+                            filter,
+                            k as usize,
+                            options.rabitq.unwrap_or_default(),
+                        )?;
+                        tracing::debug!(
+                            scanned_vectors = stats.scanned,
+                            reranked_vectors = stats.reranked,
+                            original_vector_bytes = stats.original_bytes,
+                            "SPFresh RaBitQ refinement"
+                        );
+                        Ok(hits)
+                    })
+                    .collect();
+            }
+        };
         // Convert once per batch, using the validated native-ID -> row dictionary.
         let allowed = filter.is_restricted().then(|| {
             let mut mask = vec![0u8; self.rows.len().div_ceil(8)];
@@ -371,44 +386,43 @@ impl SpFreshIndex {
         {
             return Ok(vec![Vec::new(); queries.len() / self.spec.dimension.get()]);
         }
-        self.native
-            .search_filtered(
-                queries,
-                k,
-                options.max_check,
-                options.internal_results,
-                options.search_pages,
-                allowed.as_deref(),
-            )
-            .await?
-            .into_iter()
-            .map(|hits| {
-                let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
-                for (id, distance) in hits {
-                    let row = self
-                        .rows
-                        .get(id as usize)
-                        .ok_or_else(|| vortex_err!("SPFresh ID outside mapping"))?;
-                    if !filter.includes(*row) {
-                        vortex_bail!("SPFresh returned a row outside the filter");
-                    }
-                    unique
-                        .entry(*row)
-                        .and_modify(|best| *best = best.min(distance))
-                        .or_insert(distance);
+        raw.search_filtered(
+            queries,
+            k,
+            options.max_check,
+            options.internal_results,
+            options.search_pages,
+            allowed.as_deref(),
+        )
+        .await?
+        .into_iter()
+        .map(|hits| {
+            let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
+            for (id, distance) in hits {
+                let row = self
+                    .rows
+                    .get(id as usize)
+                    .ok_or_else(|| vortex_err!("SPFresh ID outside mapping"))?;
+                if !filter.includes(*row) {
+                    vortex_bail!("SPFresh returned a row outside the filter");
                 }
-                let mut hits = unique
-                    .into_iter()
-                    .map(|(row, distance)| SearchHit { row, distance })
-                    .collect::<Vec<_>>();
-                hits.sort_unstable_by(|left, right| {
-                    left.distance
-                        .total_cmp(&right.distance)
-                        .then(left.row.cmp(&right.row))
-                });
-                Ok(hits)
-            })
-            .collect()
+                unique
+                    .entry(*row)
+                    .and_modify(|best| *best = best.min(distance))
+                    .or_insert(distance);
+            }
+            let mut hits = unique
+                .into_iter()
+                .map(|(row, distance)| SearchHit { row, distance })
+                .collect::<Vec<_>>();
+            hits.sort_unstable_by(|left, right| {
+                left.distance
+                    .total_cmp(&right.distance)
+                    .then(left.row.cmp(&right.row))
+            });
+            Ok(hits)
+        })
+        .collect()
     }
 }
 

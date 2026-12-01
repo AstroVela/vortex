@@ -939,6 +939,16 @@ fn test_rabitq_build_reopen_filter_and_flat_parity() -> VortexResult<()> {
             LIMITS,
         )?;
         let index = provider(root)?.open(&reopened, Arc::new(store)).await?;
+        #[cfg(target_os = "linux")]
+        {
+            // The native loader and the RaBitQ reranker each retain one posting descriptor.
+            let scratch = root.join("scratch").canonicalize()?;
+            let posting_fds = fs::read_dir("/proc/self/fd")?
+                .filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
+                .filter(|path| path.starts_with(&scratch) && path.ends_with("postings.bin"))
+                .count();
+            assert_eq!(posting_fds, 2);
+        }
         let ann = index
             .as_vector()
             .ok_or_else(|| vortex_err!("Missing RaBitQ vector capability"))?;

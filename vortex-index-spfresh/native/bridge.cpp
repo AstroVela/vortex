@@ -410,10 +410,7 @@ extern "C" int vortex_spfresh_score(void *opaque, const SpFreshPostingBuffer *bu
         plan.scored = true;
         SearchWorkspaces workspaces(handle, plan.max_check, plan.probes);
         auto &workspace = routing_workspace(handle, plan.max_check, plan.probes);
-        workspace.m_deduper.clear();
-        for (auto id : plan.admitted_heads) {
-            workspace.m_deduper.CheckAndSet(id);
-        }
+        workspace.PreparePostingDeduper(plan.admitted_heads);
 #ifdef VORTEX_SPFRESH_TESTING
         auto *stats = &plan.stats;
 #else

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::env;
 use std::future::Future;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
@@ -19,8 +22,11 @@ use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::VortexReadAt;
+use vortex_io::runtime::BlockingRuntime;
+use vortex_io::runtime::current::CurrentThreadRuntime;
 
 use super::Native;
+use super::RawIndex;
 use crate::SpFreshBuildOptions;
 use crate::SpFreshBundle;
 
@@ -85,10 +91,8 @@ impl VortexReadAt for GatedReader {
     }
 }
 
-#[test]
-fn pending_read_allows_another_query_and_releases_plan_on_cancel() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("native");
+fn raw_fixture(root: &Path) -> VortexResult<(RawIndex, Vec<f32>)> {
+    let path = root.join("native");
     let bundle = SpFreshBundle {
         dimension: 8,
         rows: 512,
@@ -104,7 +108,43 @@ fn pending_read_allows_another_query_and_releases_plan_on_cancel() -> VortexResu
     };
     let data = (0..4096).map(|i| i as f32).collect::<Vec<_>>();
     Native::build(&path, &data, bundle, &options)?;
-    let mut native = Native::open(&path, bundle)?;
+    Ok((RawIndex::open(&path, bundle)?, data))
+}
+
+#[test]
+fn raw_query_from_single_blocking_worker() -> VortexResult<()> {
+    // The smol pool reads its limit once per process. Isolate this case from other tests.
+    if env::var("BLOCKING_MAX_THREADS").as_deref() != Ok("1") {
+        let status = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "ffi::tests::raw_query_from_single_blocking_worker",
+            ])
+            .env("BLOCKING_MAX_THREADS", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (native, data) = raw_fixture(dir.path())?;
+    let runtime = CurrentThreadRuntime::new();
+    let (send, recv) = mpsc::channel();
+    let worker = runtime.handle().spawn_blocking(move || {
+        let hits = block_on(native.search(&data[112..120], 1, 1024, 32, 4));
+        drop(send.send(hits));
+    });
+    let hits = recv.recv_timeout(Duration::from_secs(5)).map_err(|e| {
+        vortex_err!("posting I/O stalled inside the caller's blocking worker: {e}")
+    })??;
+    block_on(worker);
+    assert_eq!(hits[0], [(14, 0.0)]);
+    Ok(())
+}
+
+#[test]
+fn pending_read_allows_another_query_and_releases_plan_on_cancel() -> VortexResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut native, data) = raw_fixture(dir.path())?;
     let source = Arc::new(GatedReader {
         file: Arc::clone(&native.postings),
         next: Mutex::new(None),

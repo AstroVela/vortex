@@ -7,19 +7,23 @@ use std::ffi::CString;
 use std::ffi::c_char;
 use std::ffi::c_void;
 use std::fmt;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use tokio::runtime::Builder as RuntimeBuilder;
+use tokio::runtime::Runtime;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_io::VortexReadAt;
 use vortex_io::runtime::BlockingRuntime;
-use vortex_io::runtime::current::CurrentThreadRuntime;
+use vortex_io::runtime::tokio::TokioRuntime;
+use vortex_io::std_file::DEFAULT_CONCURRENCY;
 use vortex_io::std_file::FileReadAt;
 
 use crate::SpFreshBuildOptions;
@@ -92,8 +96,21 @@ unsafe extern "C" {
 pub(crate) struct Native {
     handle: NonNull<c_void>,
     bundle: SpFreshBundle,
+}
+
+pub(crate) struct RawIndex {
+    native: Native,
     postings: Arc<dyn VortexReadAt>,
     posting_bytes: u64,
+}
+
+impl fmt::Debug for RawIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawIndex")
+            .field("native", &self.native)
+            .field("posting_bytes", &self.posting_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for Native {
@@ -178,13 +195,6 @@ impl Native {
 
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
         bundle.validate()?;
-        // FileReadAt dispatches positional reads onto the blocking IO pool, independently
-        // of the executor polling the provider future. Its weak handle needs a live owner.
-        static IO_RUNTIME: LazyLock<CurrentThreadRuntime> =
-            LazyLock::new(CurrentThreadRuntime::new);
-        let posting_path = root.join("postings.bin");
-        let posting_bytes = std::fs::metadata(&posting_path)?.len();
-        let postings = Arc::new(FileReadAt::open(posting_path, IO_RUNTIME.handle())?);
         let path = CString::new(root.as_os_str().as_bytes()).map_err(|err| vortex_err!("{err}"))?;
         let mut error = [0u8; 1024];
         let mut handle = std::ptr::null_mut();
@@ -204,8 +214,6 @@ impl Native {
         Ok(Self {
             handle: NonNull::new(handle).ok_or_else(|| vortex_err!("Null SPFresh handle"))?,
             bundle,
-            postings,
-            posting_bytes,
         })
     }
 
@@ -251,6 +259,32 @@ impl Native {
             })
             .collect()
     }
+}
+
+impl RawIndex {
+    pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
+        // A synchronous caller may drive search from the last worker in its own blocking pool.
+        // FileReadAt only submits blocking jobs. Keep both its dedicated pool and weak-handle
+        // adapter alive across generations.
+        static IO: LazyLock<io::Result<(Runtime, TokioRuntime)>> = LazyLock::new(|| {
+            let pool = RuntimeBuilder::new_current_thread()
+                .max_blocking_threads(DEFAULT_CONCURRENCY)
+                .thread_name("vortex-spfresh-io")
+                .build()?;
+            let adapter = TokioRuntime::from(pool.handle());
+            Ok((pool, adapter))
+        });
+        let (_, io) = IO
+            .as_ref()
+            .map_err(|e| vortex_err!("SPFresh posting I/O pool: {e}"))?;
+        let path = root.join("postings.bin");
+        let posting_bytes = std::fs::metadata(&path)?.len();
+        Ok(Self {
+            native: Native::open(root, bundle)?,
+            postings: Arc::new(FileReadAt::open(path, io.handle())?),
+            posting_bytes,
+        })
+    }
 
     #[cfg(test)]
     pub(crate) async fn search(
@@ -274,20 +308,24 @@ impl Native {
         pages: u32,
         allowed: Option<&[u8]>,
     ) -> VortexResult<Vec<Vec<(u32, f32)>>> {
-        let dimension = self.bundle.dimension as usize;
+        let dimension = self.native.bundle.dimension as usize;
         if queries.is_empty() || !queries.len().is_multiple_of(dimension) {
             vortex_bail!("Invalid native query shape");
         }
         let mut hits = Vec::with_capacity(queries.len() / dimension);
         for query in queries.chunks_exact(dimension) {
-            let plan = self.prepare(query, k, max_check, probes, pages, allowed)?;
+            let plan = self
+                .native
+                .prepare(query, k, max_check, probes, pages, allowed)?;
             let buffers =
                 read_postings(self.postings.as_ref(), self.posting_bytes, &plan.ranges).await?;
             hits.push(plan.score(&buffers)?);
         }
         Ok(hits)
     }
+}
 
+impl Native {
     fn prepare(
         &self,
         query: &[f32],

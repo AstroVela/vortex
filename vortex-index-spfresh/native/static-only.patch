@@ -488,7 +488,7 @@ index 345107a..7dcee86 100644
  
              std::vector<std::shared_ptr<Helper::DiskIO>> m_indexFiles;
 diff --git a/AnnService/inc/Core/SPANN/IExtraSearcher.h b/AnnService/inc/Core/SPANN/IExtraSearcher.h
-index 2f056ec..91db0a1 100644
+index 2f056ec..70aba34 100644
 --- a/AnnService/inc/Core/SPANN/IExtraSearcher.h
 +++ b/AnnService/inc/Core/SPANN/IExtraSearcher.h
 @@ -48,6 +48,11 @@ namespace SPTAG {
@@ -536,7 +536,7 @@ index 2f056ec..91db0a1 100644
              }
  
              void Initialize(va_list& arg) {
-@@ -231,6 +241,19 @@ namespace SPTAG {
+@@ -231,8 +241,29 @@ namespace SPTAG {
  
              std::vector<int> m_postingIDs;
  
@@ -555,7 +555,17 @@ index 2f056ec..91db0a1 100644
 +
              COMMON::OptHashPosVector m_deduper;
  
++#ifdef SPTAG_STATIC_ONLY
++            // Routing records head hits in the plan. Only the scorer needs the full visited table.
++            void PreparePostingDeduper(const std::vector<SizeType>& admitted) {
++                m_deduper.clear();
++                for (const auto row : admitted) m_deduper.CheckAndSet(row);
++            }
++#endif
++
              Helper::RequestQueue m_processIocp;
+ 
+             std::vector<PageBuffer<std::uint8_t>> m_pageBuffers;
 diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
 index 2f0ca35..968b3d0 100644
 --- a/AnnService/inc/Core/SPANN/Index.h
@@ -1086,10 +1096,10 @@ index e1ef2cf..ee338eb 100644
                  LOG(Helper::LogLevel::LL_Info, "Using AVX512 InstructionSet!\n");
              else if (HW_AVX2)
 diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-index 76f835a..af6fc27 100644
+index 76f835a..f7c1dea 100644
 --- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
 +++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-@@ -2,9 +2,18 @@
+@@ -2,9 +2,19 @@
  // Licensed under the MIT License.
  
  #include "inc/Core/SPANN/Index.h"
@@ -1098,6 +1108,7 @@ index 76f835a..af6fc27 100644
 +#include "posting_io.h"
 +#include <algorithm>
 +#include <cmath>
++#include <unordered_set>
 +#include <utility>
 +#endif
  #include "inc/Helper/VectorSetReaders/MemoryReader.h"
@@ -1108,7 +1119,7 @@ index 76f835a..af6fc27 100644
  #include <shared_mutex>
  #include <chrono>
  #include <random>
-@@ -22,7 +31,11 @@ namespace SPTAG
+@@ -22,7 +32,11 @@ namespace SPTAG
          template <typename T>
          thread_local std::shared_ptr<ExtraWorkSpace> Index<T>::m_workspace;
  
@@ -1120,7 +1131,7 @@ index 76f835a..af6fc27 100644
  
          template <typename T>
          bool Index<T>::CheckHeadIndexType() {
-@@ -98,6 +111,7 @@ namespace SPTAG
+@@ -98,6 +112,7 @@ namespace SPTAG
              }
              else
              {
@@ -1128,7 +1139,7 @@ index 76f835a..af6fc27 100644
                  if (m_options.m_useKV) {
                      if (m_options.m_inPlace) {
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, INT_MAX, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
-@@ -106,7 +120,9 @@ namespace SPTAG
+@@ -106,7 +121,9 @@ namespace SPTAG
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit * PageSize / (sizeof(T) * m_options.m_dim + sizeof(int) + sizeof(uint8_t)), m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
                      }
                  }
@@ -1139,7 +1150,7 @@ index 76f835a..af6fc27 100644
                      m_extraSearcher.reset(new ExtraStaticSearcher<T>());
                  }
              }
-@@ -139,6 +155,7 @@ namespace SPTAG
+@@ -139,6 +156,7 @@ namespace SPTAG
              }
              else
              {
@@ -1147,7 +1158,7 @@ index 76f835a..af6fc27 100644
                  if (m_options.m_useKV) {
                      if (m_options.m_inPlace) {
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_KVPath.c_str(), m_options.m_dim, INT_MAX, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold));
-@@ -149,7 +166,9 @@ namespace SPTAG
+@@ -149,7 +167,9 @@ namespace SPTAG
                  }
                  else if (m_options.m_useSPDK) {
                      m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_spdkMappingPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold, true, m_options.m_spdkBatchSize, m_options.m_bufferLength));
@@ -1158,7 +1169,7 @@ index 76f835a..af6fc27 100644
                      m_extraSearcher.reset(new ExtraStaticSearcher<T>());
                  }
              }
-@@ -163,6 +182,7 @@ namespace SPTAG
+@@ -163,6 +183,7 @@ namespace SPTAG
  
              omp_set_num_threads(m_options.m_iSSDNumberOfThreads);
  
@@ -1166,7 +1177,7 @@ index 76f835a..af6fc27 100644
              if (m_options.m_useSPDK) {
                  int m_vectorLimit = m_options.m_postingPageLimit * PageSize / (sizeof(T) * m_options.m_dim + sizeof(int) + sizeof(uint8_t));
                  m_versionMap.Initialize(m_options.m_vectorSize, m_index->m_iDataBlockSize, m_index->m_iDataCapacity);
-@@ -255,6 +275,7 @@ namespace SPTAG
+@@ -255,6 +276,7 @@ namespace SPTAG
                  }
                  m_extraSearcher->RefineIndex(vectorReader, m_index);
              }
@@ -1174,7 +1185,7 @@ index 76f835a..af6fc27 100644
  
              return ErrorCode::Success;
          }
-@@ -312,56 +333,232 @@ namespace SPTAG
+@@ -312,56 +334,236 @@ namespace SPTAG
  
  #pragma region K-NN search
  
@@ -1223,7 +1234,8 @@ index 76f835a..af6fc27 100644
 +#ifdef SPTAG_STATIC_ONLY
 +        {
 +            return RoutePostings(p_query, allowed, rows, stats,
-+                [&](ExtraWorkSpace& workspace, COMMON::QueryResultSet<T>& results, const std::vector<SizeType>&) {
++                [&](ExtraWorkSpace& workspace, COMMON::QueryResultSet<T>& results, const std::vector<SizeType>& admitted) {
++                    workspace.PreparePostingDeduper(admitted);
 +                    m_extraSearcher->SearchIndex(&workspace, results, m_index, stats);
 +                    results.SortResult();
 +                });
@@ -1302,13 +1314,16 @@ index 76f835a..af6fc27 100644
 +                m_workspace->m_allowed = allowed;
 +                m_workspace->m_allowedRows = rows;
 +#endif
++#ifndef SPTAG_STATIC_ONLY
                  m_workspace->m_deduper.clear();
++#endif
                  m_workspace->m_postingIDs.clear();
  
 -                float limitDist = p_queryResults->GetResult(0)->Dist * m_options.m_maxDistRatio;
 -                for (int i = 0; i < p_queryResults->GetResultNum(); ++i)
 +#ifdef SPTAG_STATIC_ONLY
 +                if (direct) {
++                    std::unordered_set<SizeType> seenHeadRows;
 +                    const auto scoreHead = [&](SizeType head) {
 +                        if (stats) ++stats->m_directHeadDistances;
 +                        const float distance = m_index->ComputeDistance(p_queryResults->GetQuantizedTarget(),
@@ -1321,7 +1336,7 @@ index 76f835a..af6fc27 100644
 +                            m_workspace->m_postingIDs.emplace_back(head);
 +                        }
 +                        const auto row = static_cast<SizeType>(m_vectorTranslateMap.get()[head]);
-+                        if (!m_workspace->Allows(row) || m_workspace->m_deduper.CheckAndSet(row)) return -1;
++                        if (!m_workspace->Allows(row) || !seenHeadRows.insert(row).second) return -1;
 +                        admittedHeadRows.push_back(row);
 +                        return row;
 +                    };
@@ -1429,7 +1444,7 @@ index 76f835a..af6fc27 100644
              }
  
              if (p_query.WithMeta() && nullptr != m_pMetadata)
-@@ -845,6 +1042,7 @@ namespace SPTAG
+@@ -845,6 +1047,7 @@ namespace SPTAG
                  m_index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
                  m_index->UpdateIndex();
  
@@ -1437,7 +1452,7 @@ index 76f835a..af6fc27 100644
                  if (m_options.m_useKV)
                  {
                      if (m_options.m_inPlace) {
-@@ -863,7 +1061,9 @@ namespace SPTAG
+@@ -863,7 +1066,9 @@ namespace SPTAG
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_spdkMappingPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold, true, m_options.m_spdkBatchSize));
                      }  
                  }
@@ -1448,7 +1463,7 @@ index 76f835a..af6fc27 100644
                      if (m_pQuantizer) {
                          m_extraSearcher.reset(new ExtraStaticSearcher<std::uint8_t>());
                      }
-@@ -1134,5 +1334,3 @@ template class SPTAG::SPANN::Index<Type>; \
+@@ -1134,5 +1339,3 @@ template class SPTAG::SPANN::Index<Type>; \
  
  #include "inc/Core/DefinitionList.h"
  #undef DefineVectorValueType

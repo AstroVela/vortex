@@ -250,10 +250,13 @@ the same handle with different routing budgets while a read is pending.
    It coalesces overlapping and adjacent extents up to 1 MiB, leaves gaps unread,
    and restores probe order with shared slices. Within one query the number
    of outstanding reads is limited by the source concurrency and a cap of 32. The local
-   file reader splits the batch across at most four blocking workers. Each worker
+   file reader splits the batch across at most four workers in a dedicated blocking
+   I/O pool shared by raw indexes. A caller can therefore drive a search from its
+   own blocking pool even when all of that pool's workers are busy. Each I/O worker
    reads its ranges into one aligned allocation and checks cancellation between reads.
 3. `vortex_spfresh_score` checks the count, lengths and alignment before reading
-   any posting buffer. It restores deduplication state, applies the owned filter
+   any posting buffer. It clears the scoring table once, seeds it with the plan's
+   admitted head rows, applies the owned filter
    and scores in probe order. Dropping a pending Rust future destroys its
    plan. An already-dispatched OS read owns its descriptor and buffer until it
    returns. Synchronous C callers use the same prepare and score functions.

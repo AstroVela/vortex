@@ -308,12 +308,18 @@ void test_detached_plan(const Fixture &fixture) {
                                             fixture.pages, mask.data(), mask.size(), expected_ids.data(),
                                             expected_distances.data(), error) == 0, error);
 
+    // No indexed row has this ID. Preparing another plan must leave the scorer's table alone.
+    auto *workspace = static_cast<SPTAG::SPANN::ExtraWorkSpace *>(
+        const_cast<void *>(vortex_spfresh_test_workspaces(handle.get()).postings));
+    require(workspace && !workspace->m_deduper.CheckAndSet(fixture.rows), "Unexpected visited row");
     void *raw = nullptr;
     const SpFreshPostingRange *ranges = nullptr;
     uint32_t count = 0;
     require(vortex_spfresh_prepare(handle.get(), query.data(), fixture.dimension, 5, 4096, 64,
                                     fixture.pages, mask.data(), mask.size(), &raw, &ranges, &count, error) == 0, error);
     std::unique_ptr<void, decltype(&vortex_spfresh_free_plan)> plan(raw, vortex_spfresh_free_plan);
+    require(vortex_spfresh_test_workspaces(handle.get()).postings == workspace, "Prepare replaced the workspace");
+    require(workspace->m_deduper.CheckAndSet(fixture.rows), "Preparing a plan reset the scoring table");
     require(count > 0 && count <= 64, "Detached query did not select postings");
     std::fill(query.begin(), query.end(), 0);
     std::fill(mask.begin(), mask.end(), 0);
