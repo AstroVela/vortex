@@ -264,8 +264,8 @@ impl Native {
 impl RawIndex {
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
         // A synchronous caller may drive search from the last worker in its own blocking pool.
-        // FileReadAt only submits blocking jobs. Keep both its dedicated pool and weak-handle
-        // adapter alive across generations.
+        // Check the posting length and read its ranges on a dedicated blocking pool.
+        // Keep the pool and its weak-handle adapter alive across generations.
         static IO: LazyLock<io::Result<(Runtime, TokioRuntime)>> = LazyLock::new(|| {
             let pool = RuntimeBuilder::new_current_thread()
                 .max_blocking_threads(DEFAULT_CONCURRENCY)

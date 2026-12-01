@@ -101,9 +101,7 @@ pub trait VortexReadAt: Send + Sync + 'static {
         max_concurrency: usize,
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         async move {
-            if max_concurrency == 0 {
-                vortex_bail!("Range read concurrency must be positive");
-            }
+            check_concurrency(max_concurrency)?;
             let mut buffers = vec![BufferHandle::new_host(ByteBuffer::empty()); ranges.len()];
             let mut reads = stream::iter(ranges.into_iter().enumerate())
                 .map(|(index, (offset, len))| async move {
@@ -117,6 +115,37 @@ pub trait VortexReadAt: Send + Sync + 'static {
         }
         .boxed()
     }
+
+    /// Read a batch and verify that the source has `expected_size` bytes.
+    /// Sources may check the length alongside the reads. An empty batch still verifies the length.
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        async move {
+            check_concurrency(max_concurrency)?;
+            verify_size(expected_size, self.size().await?)?;
+            self.read_many(ranges, alignment, max_concurrency).await
+        }
+        .boxed()
+    }
+}
+
+pub(crate) fn check_concurrency(max_concurrency: usize) -> VortexResult<()> {
+    if max_concurrency == 0 {
+        vortex_bail!("Range read concurrency must be positive");
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_size(expected: u64, actual: u64) -> VortexResult<()> {
+    if actual != expected {
+        vortex_bail!("Source size changed: expected {expected} bytes, found {actual}");
+    }
+    Ok(())
 }
 
 impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
@@ -152,6 +181,17 @@ impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
         max_concurrency: usize,
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         self.as_ref().read_many(ranges, alignment, max_concurrency)
+    }
+
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        self.as_ref()
+            .read_many_at_size(ranges, alignment, max_concurrency, expected_size)
     }
 }
 

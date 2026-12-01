@@ -28,9 +28,6 @@ pub(crate) async fn read_postings(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    if reader.size().await? != object_size {
-        vortex_bail!("SPFresh posting file changed size after open");
-    }
     let mut ordered = Vec::with_capacity(ranges.len());
     for (ordinal, range) in ranges.iter().enumerate() {
         let end = range
@@ -63,7 +60,9 @@ pub(crate) async fn read_postings(
         .map(|(range, _)| Ok((range.start, usize::try_from(range.end - range.start)?)))
         .collect::<VortexResult<Vec<_>>>()?;
     let alignment = Alignment::of::<f32>();
-    let results = reader.read_many(physical, alignment, 32).await?;
+    let results = reader
+        .read_many_at_size(physical, alignment, 32, object_size)
+        .await?;
     if results.len() != groups.len() {
         vortex_bail!("Wrong number of SPFresh posting buffers");
     }
@@ -161,6 +160,9 @@ mod tests {
         source.reads.get_mut().clear();
         for bad in [span(60, 8), span(u64::MAX, 1)] {
             assert!(block_on(read_postings(&source, 64, &[ranges[0], bad])).is_err());
+        }
+        for wrong_size in [63, 65] {
+            assert!(block_on(read_postings(&source, wrong_size, &ranges)).is_err());
         }
         assert!(source.reads.get_mut().is_empty());
         source.short = true;

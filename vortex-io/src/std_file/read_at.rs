@@ -29,6 +29,8 @@ use vortex_utils::parallelism::get_available_parallelism;
 
 use crate::CoalesceConfig;
 use crate::VortexReadAt;
+use crate::read_at::check_concurrency;
+use crate::read_at::verify_size;
 use crate::runtime::Handle;
 
 /// Read exactly `buffer.len()` bytes from `file` starting at `offset`.
@@ -113,13 +115,7 @@ impl VortexReadAt for FileReadAt {
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         let file = Arc::clone(&self.file);
-        let handle = self.handle.clone();
-        async move {
-            handle
-                .spawn_blocking(move || Ok(file.metadata()?.len()))
-                .await
-        }
-        .boxed()
+        async move { Ok(file.metadata()?.len()) }.boxed()
     }
 
     fn read_at(
@@ -149,39 +145,66 @@ impl VortexReadAt for FileReadAt {
         alignment: Alignment,
         max_concurrency: usize,
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
-        let file = Arc::clone(&self.file);
-        let handle = self.handle.clone();
-        let allocator = Arc::clone(&self.allocator);
-        async move {
-            if max_concurrency == 0 {
-                vortex_bail!("Range read concurrency must be positive");
+        self.read_batches(ranges, alignment, max_concurrency, None)
+            .boxed()
+    }
+
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        self.read_batches(ranges, alignment, max_concurrency, Some(expected_size))
+            .boxed()
+    }
+}
+
+impl FileReadAt {
+    async fn read_batches(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        mut expected_size: Option<u64>,
+    ) -> VortexResult<Vec<BufferHandle>> {
+        check_concurrency(max_concurrency)?;
+        if ranges.is_empty() {
+            if let Some(expected) = expected_size {
+                let file = Arc::clone(&self.file);
+                self.handle
+                    .spawn_blocking(move || verify_size(expected, file.metadata()?.len()))
+                    .await?;
             }
-            if ranges.is_empty() {
-                return Ok(Vec::new());
-            }
-            // The file worker reads each chunk serially. Keep several chunks in flight on
-            // multicore nodes without scheduling an individual task per file range.
-            let workers = get_available_parallelism()
-                .unwrap_or(1)
-                .min(max_concurrency)
-                .min(4);
-            let chunk_len = ranges.len().div_ceil(workers).max(8);
-            let caller = Arc::new(());
-            let mut tasks = Vec::with_capacity(workers);
-            for chunk in ranges.chunks(chunk_len) {
-                let file = Arc::clone(&file);
-                let allocator = Arc::clone(&allocator);
-                let batch = chunk.to_vec();
-                let waiting = Arc::downgrade(&caller);
-                tasks.push(handle.spawn_blocking(move || {
-                    read_file_batch(&file, allocator.as_ref(), batch, alignment, &waiting)
-                }));
-            }
-            let result = futures::future::try_join_all(tasks).await;
-            drop(caller);
-            Ok(result?.into_iter().flatten().collect())
+            return Ok(Vec::new());
         }
-        .boxed()
+        // The file worker reads each chunk serially. Keep several chunks in flight on
+        // multicore nodes without scheduling an individual task per file range.
+        let workers = get_available_parallelism()
+            .unwrap_or(1)
+            .min(max_concurrency)
+            .min(4);
+        let chunk_len = ranges.len().div_ceil(workers).max(8);
+        let caller = Arc::new(());
+        let mut tasks = Vec::with_capacity(workers);
+        for chunk in ranges.chunks(chunk_len) {
+            let file = Arc::clone(&self.file);
+            let allocator = Arc::clone(&self.allocator);
+            let batch = chunk.to_vec();
+            let waiting = Arc::downgrade(&caller);
+            // One worker checks the descriptor for the entire batch.
+            let expected = expected_size.take();
+            tasks.push(self.handle.spawn_blocking(move || {
+                if let Some(expected) = expected {
+                    verify_size(expected, file.metadata()?.len())?;
+                }
+                read_file_batch(&file, allocator.as_ref(), batch, alignment, &waiting)
+            }));
+        }
+        let result = futures::future::try_join_all(tasks).await;
+        drop(caller);
+        Ok(result?.into_iter().flatten().collect())
     }
 }
 

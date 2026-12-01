@@ -26,6 +26,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 
 use crate::VortexReadAt;
+use crate::compat::Compat;
 use crate::runtime::Task;
 use crate::runtime::single::block_on;
 use crate::runtime::tokio::TokioRuntime;
@@ -136,28 +137,46 @@ fn test_file_read_with_real_file_single_thread() {
 }
 
 #[test]
-fn file_size_uses_the_blocking_pool() -> VortexResult<()> {
+fn checked_file_batch_observes_size_on_the_blocking_worker() -> VortexResult<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .build()?;
     runtime.block_on(async {
         let file = NamedTempFile::new()?;
         std::fs::write(file.path(), TEST_DATA)?;
-        let reader = FileReadAt::open(file.path(), TokioRuntime::current())?;
-        let (started, busy) = oneshot::channel();
-        let (release, gate) = mpsc::channel::<()>();
-        let worker = tokio::task::spawn_blocking(move || {
-            let _ = started.send(());
-            let _ = gate.recv();
-        });
-        busy.await
-            .map_err(|_| vortex_err!("blocking worker did not start"))?;
-        let mut size = reader.size();
-        let first_poll = futures::poll!(&mut size);
-        drop(release);
-        worker.await.map_err(|err| vortex_err!("{err}"))?;
-        assert!(first_poll.is_pending());
-        assert_eq!(size.await?, TEST_DATA.len() as u64);
+        let reader = Arc::new(Compat::new(FileReadAt::open(
+            file.path(),
+            TokioRuntime::current(),
+        )?));
+        let expected = TEST_DATA.len() as u64;
+        let memory = ByteBuffer::from(TEST_DATA.to_vec());
+        let sources: [&dyn VortexReadAt; 2] = [&reader, &memory];
+        for source in sources {
+            let empty = source.read_many_at_size(Vec::new(), Alignment::none(), 1, expected);
+            assert!(empty.await?.is_empty());
+            let changed = source.read_many_at_size(Vec::new(), Alignment::none(), 1, expected + 1);
+            assert!(changed.await.is_err());
+        }
+        for changed in [expected + 1, expected - 1] {
+            file.as_file().set_len(expected)?;
+            let (started, busy) = oneshot::channel();
+            let (release, gate) = mpsc::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = gate.recv();
+            });
+            busy.await
+                .map_err(|_| vortex_err!("blocking worker did not start"))?;
+            let invalid = reader.read_many_at_size(Vec::new(), Alignment::none(), 0, expected);
+            assert!(invalid.now_or_never().is_some_and(|result| result.is_err()));
+            let mut batch = reader.read_many_at_size(vec![(0, 1)], Alignment::none(), 1, expected);
+            assert!(futures::poll!(&mut batch).is_pending());
+            // The requested byte is still readable at both sizes.
+            file.as_file().set_len(changed)?;
+            drop(release);
+            worker.await.map_err(|err| vortex_err!("{err}"))?;
+            assert!(batch.await.is_err());
+        }
         Ok(())
     })
 }
@@ -170,7 +189,7 @@ struct GatedReadAt {
 
 impl VortexReadAt for GatedReadAt {
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        self.data.size()
+        std::future::pending().boxed()
     }
 
     fn concurrency(&self) -> usize {
@@ -205,6 +224,8 @@ fn batch_uses_available_slots_while_earlier_ranges_are_pending() -> VortexResult
             first: Mutex::new(Some(gate)),
             issued: AtomicUsize::new(0),
         };
+        let invalid = source.read_many_at_size(Vec::new(), Alignment::none(), 0, 0);
+        assert!(invalid.now_or_never().is_some_and(|result| result.is_err()));
         let offsets = [2, 0, 1];
         let mut batch = source.read_many(
             offsets.map(|offset| (offset, 1)).to_vec(),

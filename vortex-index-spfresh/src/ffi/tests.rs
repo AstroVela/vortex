@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::env;
+use std::fs::OpenOptions;
 use std::future::Future;
 use std::path::Path;
 use std::process::Command;
@@ -30,7 +31,7 @@ use super::RawIndex;
 use crate::SpFreshBuildOptions;
 use crate::SpFreshBundle;
 
-// Hold one real positional read. Other futures on the same source proceed.
+// Hold one real posting batch. Other futures on the same source proceed.
 struct GatedReader {
     file: Arc<dyn VortexReadAt>,
     next: Mutex<Option<HeldRead>>,
@@ -76,8 +77,16 @@ impl VortexReadAt for GatedReader {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        self.file.read_at(offset, length, alignment)
+    }
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         let gate = self.next.lock().take();
-        let file = Arc::clone(&self.file);
         async move {
             if let Some(gate) = gate {
                 let _ = gate.entered.send(());
@@ -85,7 +94,9 @@ impl VortexReadAt for GatedReader {
                     .await
                     .map_err(|_| vortex_err!("injected posting read failure"))?;
             }
-            file.read_at(offset, length, alignment).await
+            self.file
+                .read_many_at_size(ranges, alignment, max_concurrency, expected_size)
+                .await
         }
         .boxed()
     }
@@ -138,6 +149,23 @@ fn raw_query_from_single_blocking_worker() -> VortexResult<()> {
     })??;
     block_on(worker);
     assert_eq!(hits[0], [(14, 0.0)]);
+    Ok(())
+}
+
+#[test]
+fn raw_query_rejects_a_resized_posting_file() -> VortexResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (native, data) = raw_fixture(dir.path())?;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("native/postings.bin"))?;
+    let size = file.metadata()?.len();
+    let query = || block_on(native.search(&data[112..120], 1, 1024, 32, 4));
+    assert_eq!(query()?[0], [(14, 0.0)]);
+    for changed in [size + 1, size - 1] {
+        file.set_len(changed)?;
+        assert!(query().is_err());
+    }
     Ok(())
 }
 
