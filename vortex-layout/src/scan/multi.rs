@@ -47,6 +47,7 @@ use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_io::ReadAuthorization;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_scan::DataSource;
@@ -229,6 +230,9 @@ impl DataSource for MultiLayoutDataSource {
         for child in self.children.iter() {
             match child {
                 MultiLayoutChild::Opened { reader, .. } => {
+                    if reader.read_authorization().is_some() {
+                        return Precision::Absent;
+                    }
                     opened_count += 1;
                     sum = sum.saturating_add(reader.row_count());
                 }
@@ -504,7 +508,10 @@ fn reader_partition(
 
     // Check file-level pruning: if the filter can be proven false for the entire row range
     // using file-level statistics, skip this reader entirely.
-    if let Ok(Some(filter)) = &request.filter {
+    let authorize = reader.read_authorization();
+    if authorize.is_none()
+        && let Ok(Some(filter)) = &request.filter
+    {
         let mask_len = usize::try_from(row_range.end - row_range.start).unwrap_or(usize::MAX);
         let mask = Mask::new_true(mask_len);
         if let Ok(pruning_future) = reader.pruning_evaluation(&row_range, filter, mask)
@@ -516,6 +523,9 @@ fn reader_partition(
     }
 
     stream::once(async move {
+        if let Some(authorize) = authorize {
+            authorize().await?;
+        }
         Ok(Box::new(MultiLayoutPartition {
             reader,
             session,
@@ -550,11 +560,13 @@ impl Partition for MultiLayoutPartition {
     }
 
     fn row_count(&self) -> Precision<u64> {
+        if self.reader.read_authorization().is_some() {
+            return Precision::Absent;
+        }
         let Some(row_range) = self.request.row_range.as_ref() else {
             return Precision::Absent;
         };
-        let row_count = row_range.end - row_range.start;
-        let row_count = self.request.selection.row_count(row_count);
+        let row_count = self.request.selection.row_count_in(row_range);
         let row_count = self
             .request
             .limit
@@ -573,6 +585,10 @@ impl Partition for MultiLayoutPartition {
 
     fn byte_size(&self) -> Precision<u64> {
         Precision::Absent
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.reader.read_authorization()
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {

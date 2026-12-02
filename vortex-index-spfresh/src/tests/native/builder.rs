@@ -106,7 +106,7 @@ async fn prepare(
     prepare_with_options(root, session, &config()).await
 }
 
-async fn prepare_with_options(
+pub(super) async fn prepare_with_options(
     root: &Path,
     session: &VortexSession,
     build_options: &SpFreshBuildOptions,
@@ -828,67 +828,78 @@ fn test_static_builder_validates_request_before_scan() -> VortexResult<()> {
     })
 }
 
+pub(super) async fn prepare_multipage(
+    root: &Path,
+    session: &VortexSession,
+) -> VortexResult<(Arc<LocalIndexStore>, IndexMetadata, Control, Vec<f32>)> {
+    fs::create_dir(root.join("scratch"))?;
+    fs::create_dir(root.join("store"))?;
+    let count = 30_000u32;
+    let snapshot = Snapshot {
+        dataset_id: "multipage".into(),
+        version: "v1".into(),
+        schema_fingerprint: "f32-8".into(),
+        files: vec![SourceFile {
+            id: 11,
+            uri: "test://multipage".into(),
+            version: "v1".into(),
+            row_count: u64::from(count),
+        }],
+    };
+    let values = (0..count)
+        .flat_map(|id| {
+            let mut state = id + 1;
+            (0..8).map(move |_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                f32::from((state >> 16) as u16) / 65536.0
+            })
+        })
+        .collect::<Vec<_>>();
+    let query = values[7 * 8..8 * 8].to_vec();
+    let source = Arc::new(TestSource {
+        snapshot: snapshot.clone(),
+        rows: (0..u64::from(count))
+            .map(|row_offset| RowAddress {
+                file_id: 11,
+                row_offset,
+            })
+            .collect(),
+        data: projected(values, 8, Validity::NonNullable)?,
+        fail: false,
+        scans: AtomicUsize::new(0),
+    });
+    let store = Arc::new(LocalIndexStore::create(
+        root.join("store"),
+        "generation-1",
+        LIMITS,
+    )?);
+    let config = SpFreshBuildOptions {
+        head_count: 60,
+        replicas: 1,
+        posting_page_limit: 128,
+        ..config()
+    };
+    let metadata = builder(root, session)?
+        .build(
+            request(metadata(snapshot.clone()), &config)?,
+            source,
+            Arc::clone(&store) as Arc<dyn IndexStore>,
+        )
+        .await?;
+    let generation = store.seal(&metadata)?;
+    let control = Control {
+        snapshot,
+        generation,
+    };
+    Ok((store, metadata, control, query))
+}
+
 #[test]
 fn test_static_builder_real_multipage_postings() -> VortexResult<()> {
     block_on(|handle| async move {
-        let session = session(handle)?;
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        fs::create_dir(root.join("scratch"))?;
-        fs::create_dir(root.join("store"))?;
-        let count = 30_000u32;
-        let snapshot = Snapshot {
-            dataset_id: "multipage".into(),
-            version: "v1".into(),
-            schema_fingerprint: "f32-8".into(),
-            files: vec![SourceFile {
-                id: 11,
-                uri: "test://multipage".into(),
-                version: "v1".into(),
-                row_count: u64::from(count),
-            }],
-        };
-        let values = (0..count)
-            .flat_map(|id| {
-                let mut state = id + 1;
-                (0..8).map(move |_| {
-                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    f32::from((state >> 16) as u16) / 65536.0
-                })
-            })
-            .collect::<Vec<_>>();
-        let query = values[7 * 8..8 * 8].to_vec();
-        let source = Arc::new(TestSource {
-            snapshot: snapshot.clone(),
-            rows: (0..u64::from(count))
-                .map(|row_offset| RowAddress {
-                    file_id: 11,
-                    row_offset,
-                })
-                .collect(),
-            data: projected(values, 8, Validity::NonNullable)?,
-            fail: false,
-            scans: AtomicUsize::new(0),
-        });
-        let store = Arc::new(LocalIndexStore::create(
-            root.join("store"),
-            "generation-1",
-            LIMITS,
-        )?);
-        let config = SpFreshBuildOptions {
-            head_count: 60,
-            replicas: 1,
-            posting_page_limit: 128,
-            ..config()
-        };
-        let metadata = builder(root, &session)?
-            .build(
-                request(metadata(snapshot), &config)?,
-                source,
-                Arc::clone(&store) as Arc<dyn IndexStore>,
-            )
-            .await?;
-        store.seal(&metadata)?;
+        let (store, metadata, _, query) = prepare_multipage(root, &session(handle)?).await?;
         let artifact = metadata
             .artifacts
             .iter()

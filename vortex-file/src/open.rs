@@ -14,6 +14,7 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::VortexReadAt;
+use vortex_io::read_at_bounded;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_layout::segments::InstrumentedSegmentCache;
 use vortex_layout::segments::NoOpSegmentCache;
@@ -33,6 +34,7 @@ use crate::DeserializeStep;
 use crate::EOF_SIZE;
 use crate::MAX_POSTSCRIPT_SIZE;
 use crate::VortexFile;
+use crate::access::ReadGuard;
 use crate::footer::Footer;
 use crate::segments::BufferSegmentSource;
 use crate::segments::FileSegmentSource;
@@ -134,6 +136,8 @@ impl VortexOpenOptions {
     ///
     /// The cache is checked before the underlying file segment source. Segments covered by the
     /// initial footer read are also inserted into an internal first-read cache.
+    /// Authorized readers use only the per-open initial segments and their verified byte cache.
+    /// An external cache keyed by segment ID cannot distinguish objects or scopes.
     pub fn with_segment_cache(mut self, segment_cache: Arc<dyn SegmentCache>) -> Self {
         self.segment_cache = Some(segment_cache);
         self
@@ -191,6 +195,7 @@ impl VortexOpenOptions {
     ///
     /// If this is provided, then the Vortex file can be opened without performing any I/O.
     /// Once open, the [`Footer`] can be accessed via [`crate::VortexFile::footer`].
+    /// The caller must supply the footer for the exact object version being opened.
     pub fn with_footer(mut self, footer: Footer) -> Self {
         self.dtype = Some(footer.layout().dtype().clone());
         self.footer = Some(footer);
@@ -308,9 +313,15 @@ impl VortexOpenOptions {
     ///
     /// This is the common path for files, object stores, and custom random-access sources.
     pub async fn open_read<R: VortexReadAt + Clone>(self, reader: R) -> VortexResult<VortexFile> {
+        let read_guard = reader.read_authorization().map(ReadGuard);
+        if let Some(guard) = &read_guard {
+            guard.check().await?;
+        }
         let segment_cache = self
             .segment_cache
-            .clone()
+            .as_ref()
+            .filter(|_| read_guard.is_none())
+            .cloned()
             .unwrap_or_else(|| Arc::new(NoOpSegmentCache));
 
         let metrics_registry = self
@@ -363,8 +374,12 @@ impl VortexOpenOptions {
         } else {
             Arc::new(HashMap::new())
         };
-        let file =
-            VortexFile::new(footer, segment_source, self.session.clone()).with_metadata(metadata);
+        if let Some(guard) = &read_guard {
+            guard.check().await?;
+        }
+        let file = VortexFile::new(footer, segment_source, self.session.clone())
+            .with_metadata(metadata)
+            .with_read_guard(read_guard);
         Ok(if self.cache_layout_reader {
             file.with_caching()
         } else {
@@ -387,11 +402,11 @@ impl VortexOpenOptions {
         }
 
         let initial_offset = file_size - initial_read_size as u64;
-        let initial_read: ByteBuffer = read
-            .read_at(initial_offset, initial_read_size, Alignment::none())
-            .await?
-            .try_into_host()?
-            .await?;
+        let initial_read: ByteBuffer =
+            read_at_bounded(read, initial_offset, initial_read_size, Alignment::none())
+                .await?
+                .try_into_host()?
+                .await?;
 
         let mut deserializer = Footer::deserializer(initial_read, self.session.clone())
             .with_size(file_size)
@@ -403,8 +418,7 @@ impl VortexOpenOptions {
         let footer = loop {
             match deserializer.deserialize()? {
                 DeserializeStep::NeedMoreData { offset, len } => {
-                    let more_data = read
-                        .read_at(offset, len, Alignment::none())
+                    let more_data = read_at_bounded(read, offset, len, Alignment::none())
                         .await?
                         .try_into_host()?
                         .await?;

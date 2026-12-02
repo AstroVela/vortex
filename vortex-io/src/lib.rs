@@ -27,6 +27,8 @@ pub mod runtime;
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod std_file;
+#[cfg(all(feature = "tiered-cache", not(target_arch = "wasm32")))]
+pub mod tiered_read_at;
 #[cfg(feature = "tokio")]
 mod tokio;
 mod write;

@@ -112,6 +112,17 @@ impl PostingManifest {
         }
         Ok(())
     }
+
+    #[cfg(feature = "tiered-cache")]
+    pub(crate) fn verify(&self, offset: u64, data: &[u8]) -> VortexResult<()> {
+        self.check_range(offset, data.len())?;
+        self.verify_pages(offset, data)
+    }
+
+    #[cfg(feature = "tiered-cache")]
+    pub(crate) fn integrity(&self) -> String {
+        fingerprint(digest::digest(&digest::SHA256, &self.bytes).as_ref())
+    }
 }
 
 #[cfg(feature = "native")]
@@ -124,7 +135,9 @@ mod reader {
     use vortex_buffer::Alignment;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_io::ReadAuthorization;
     use vortex_io::VortexReadAt;
+    use vortex_io::read_at_bounded;
 
     use super::PostingManifest;
 
@@ -134,6 +147,14 @@ mod reader {
     }
 
     impl VortexReadAt for VerifiedPostings {
+        fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+            self.source.read_authorization()
+        }
+
+        fn uses_tiered_cache(&self) -> bool {
+            self.source.uses_tiered_cache()
+        }
+
         fn concurrency(&self) -> usize {
             self.source.concurrency()
         }
@@ -152,8 +173,7 @@ mod reader {
             let manifest = Arc::clone(&self.manifest);
             async move {
                 manifest.check_range(offset, length)?;
-                let bytes = source
-                    .read_at(offset, length, alignment)
+                let bytes = read_at_bounded(source.as_ref(), offset, length, alignment)
                     .await?
                     .try_into_host()?
                     .await?;
@@ -197,6 +217,14 @@ mod tests {
         let directory = artifact("routing", b"directory");
         let bytes: Bytes = seal(input.path(), &object, b"directory")?.into();
         let manifest = PostingManifest::parse(bytes.clone(), &object, &directory)?;
+        #[cfg(feature = "tiered-cache")]
+        {
+            let mut inconsistent_pages = bytes.to_vec();
+            inconsistent_pages[HEADER] ^= 1;
+            let other = PostingManifest::parse(inconsistent_pages.into(), &object, &directory)?;
+            assert_ne!(manifest.integrity(), other.integrity());
+            assert!(other.verify_pages(0, &postings[..PAGE]).is_err());
+        }
         manifest.check_range(PAGE as u64, 7)?;
         manifest.verify_pages(PAGE as u64, &postings[PAGE..])?;
         assert!(manifest.check_range(1, PAGE).is_err());

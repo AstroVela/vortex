@@ -5,6 +5,7 @@ mod expr;
 
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::future::Future;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use vortex_array::expr::traversal::TraversalOrder;
 use vortex_array::scalar::PValue;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_io::ReadAuthorization;
 use vortex_mask::Mask;
 use vortex_sequence::Sequence;
 use vortex_sequence::SequenceArray;
@@ -62,6 +64,13 @@ impl RowIdxLayoutReader {
             child,
             partition_cache: DashMap::with_hasher(Default::default()),
             session,
+        }
+    }
+
+    fn protect_mask(&self, mask: MaskFuture) -> MaskFuture {
+        match self.read_authorization() {
+            Some(authorize) => MaskFuture::new(mask.len(), protect_result(authorize, mask)),
+            None => mask,
         }
     }
 
@@ -160,6 +169,10 @@ impl Display for Partition {
 }
 
 impl LayoutReader for RowIdxLayoutReader {
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.child.read_authorization()
+    }
+
     fn name(&self) -> &Arc<str> {
         &self.name
     }
@@ -187,7 +200,7 @@ impl LayoutReader for RowIdxLayoutReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
-        Ok(match &self.partition_expr(expr)? {
+        let result = match &self.partition_expr(expr)? {
             Partitioning::RowIdx(expr) => row_idx_mask_future(
                 self.row_offset,
                 row_range,
@@ -197,7 +210,8 @@ impl LayoutReader for RowIdxLayoutReader {
             ),
             Partitioning::Child(expr) => self.child.pruning_evaluation(row_range, expr, mask)?,
             Partitioning::Partitioned(..) => MaskFuture::ready(mask),
-        })
+        };
+        Ok(self.protect_mask(result))
     }
 
     fn filter_evaluation(
@@ -206,7 +220,7 @@ impl LayoutReader for RowIdxLayoutReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        match &self.partition_expr(expr)? {
+        let result = match &self.partition_expr(expr)? {
             // Since this is run during pruning, we skip re-evaluating the row index expression
             // during the filter evaluation.
             Partitioning::RowIdx(_) => Ok(mask),
@@ -235,7 +249,8 @@ impl LayoutReader for RowIdxLayoutReader {
                 },
                 self.session.clone(),
             ),
-        }
+        }?;
+        Ok(self.protect_mask(result))
     }
 
     fn projection_evaluation(
@@ -244,7 +259,7 @@ impl LayoutReader for RowIdxLayoutReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
-        match &self.partition_expr(expr)? {
+        let result = match &self.partition_expr(expr)? {
             Partitioning::RowIdx(expr) => Ok(row_idx_array_future(
                 self.row_offset,
                 row_range,
@@ -265,12 +280,26 @@ impl LayoutReader for RowIdxLayoutReader {
                     Partition::Child => self.child.projection_evaluation(row_range, expr, mask),
                 })
             }
-        }
+        }?;
+        Ok(match self.read_authorization() {
+            Some(authorize) => protect_result(authorize, result).boxed(),
+            None => result,
+        })
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+async fn protect_result<T>(
+    authorize: Arc<ReadAuthorization>,
+    result: impl Future<Output = VortexResult<T>>,
+) -> VortexResult<T> {
+    authorize().await?;
+    let result = result.await?;
+    authorize().await?;
+    Ok(result)
 }
 
 fn replace_row_idx(expr: BoundExpression) -> VortexResult<BoundExpression> {

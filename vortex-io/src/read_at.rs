@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::alloc::Layout;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -8,11 +10,15 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream;
 use vortex_array::buffer::BufferHandle;
+pub use vortex_array::stream::ReadAuthorization;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_metrics::Counter;
 use vortex_metrics::Histogram;
 use vortex_metrics::Label;
@@ -61,6 +67,24 @@ pub trait VortexReadAt: Send + Sync + 'static {
         None
     }
 
+    /// Live authorization for data served by caches above this source.
+    ///
+    /// Consumers check it before accessing and before returning cached data. Sources with
+    /// authorization also check their own reads. Wrappers must forward this capability.
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        None
+    }
+
+    /// Hard byte limit on a single logical `read_at` call when one is imposed by the source.
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        None
+    }
+
+    /// Whether this reader already uses a node tiered cache. Wrappers forward this flag.
+    fn uses_tiered_cache(&self) -> bool {
+        false
+    }
+
     /// Configuration for merging nearby I/O requests into fewer, larger reads.
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         None
@@ -102,6 +126,10 @@ pub trait VortexReadAt: Send + Sync + 'static {
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         async move {
             check_concurrency(max_concurrency)?;
+            let authorize = self.read_authorization();
+            if let Some(authorize) = &authorize {
+                authorize().await?;
+            }
             let mut buffers = vec![BufferHandle::new_host(ByteBuffer::empty()); ranges.len()];
             let mut reads = stream::iter(ranges.into_iter().enumerate())
                 .map(|(index, (offset, len))| async move {
@@ -110,6 +138,9 @@ pub trait VortexReadAt: Send + Sync + 'static {
                 .buffer_unordered(self.concurrency().max(1).min(max_concurrency));
             while let Some((index, result)) = reads.next().await {
                 buffers[index] = result?;
+            }
+            if let Some(authorize) = &authorize {
+                authorize().await?;
             }
             Ok(buffers)
         }
@@ -134,6 +165,73 @@ pub trait VortexReadAt: Send + Sync + 'static {
     }
 }
 
+/// Require both authorizations when attaching one reader to another.
+pub fn combine_read_authorization(
+    first: Option<Arc<ReadAuthorization>>,
+    second: Option<Arc<ReadAuthorization>>,
+) -> Option<Arc<ReadAuthorization>> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(Arc::new(move || {
+            let first = Arc::clone(&first);
+            let second = Arc::clone(&second);
+            async move {
+                first().await?;
+                second().await
+            }
+            .boxed()
+        })),
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (None, None) => None,
+    }
+}
+
+/// Read a contiguous logical range while respecting the source's single-call limit.
+///
+/// If the range requires several calls, assemble the pieces into one aligned host buffer.
+pub async fn read_at_bounded(
+    reader: &dyn VortexReadAt,
+    offset: u64,
+    length: usize,
+    alignment: Alignment,
+) -> VortexResult<BufferHandle> {
+    check_read_allocation(length, alignment)?;
+    let Some(cap) = reader.max_read_size().filter(|cap| length > cap.get()) else {
+        return reader.read_at(offset, length, alignment).await;
+    };
+    let end = offset
+        .checked_add(u64::try_from(length)?)
+        .ok_or_else(|| vortex_err!("Bounded read range overflow"))?;
+    vortex_ensure!(
+        end <= reader.size().await?,
+        "Bounded read exceeds the source size"
+    );
+    let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
+    let mut position = offset;
+    for part in output.as_mut_slice().chunks_mut(cap.get()) {
+        let buffer = reader
+            .read_at(position, part.len(), Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        vortex_ensure!(buffer.len() == part.len(), "Short bounded range read");
+        part.copy_from_slice(buffer.as_slice());
+        position += part.len() as u64;
+    }
+    if let Some(authorize) = reader.read_authorization() {
+        authorize().await?;
+    }
+    Ok(BufferHandle::new_host(output.freeze()))
+}
+
+pub(crate) fn check_read_allocation(length: usize, alignment: Alignment) -> VortexResult<()> {
+    let capacity = length
+        .checked_add(*alignment.max(Alignment::DEFAULT_ALIGNMENT))
+        .ok_or_else(|| vortex_err!("Aligned read size exceeds the host allocation limit"))?;
+    Layout::array::<u8>(capacity)
+        .map_err(|_| vortex_err!("Aligned read size exceeds the host allocation limit"))?;
+    Ok(())
+}
+
 pub(crate) fn check_concurrency(max_concurrency: usize) -> VortexResult<()> {
     if max_concurrency == 0 {
         vortex_bail!("Range read concurrency must be positive");
@@ -151,6 +249,18 @@ pub(crate) fn verify_size(expected: u64, actual: u64) -> VortexResult<()> {
 impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.as_ref().uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.as_ref().read_authorization()
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.as_ref().max_read_size()
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        self.as_ref().uses_tiered_cache()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
@@ -354,6 +464,18 @@ impl Drop for InnerMetrics {
 impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.read.uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.read.read_authorization()
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.read.max_read_size()
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        self.read.uses_tiered_cache()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

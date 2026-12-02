@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -27,6 +28,15 @@ use vortex_index::SearchMode;
 use vortex_index::VectorIndex;
 use vortex_index::VectorSearchOptions;
 use vortex_index::VectorSpec;
+use vortex_io::ReadAuthorization;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::combine_read_authorization;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredObject;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadCache;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadScope;
 
 use crate::SPFRESH_FORMAT_VERSION;
 use crate::SPFRESH_ID;
@@ -87,6 +97,8 @@ pub struct SpFreshProvider {
     scratch_root: PathBuf,
     limits: SpFreshLimits,
     builder: Option<SpFreshIndexBuilder>,
+    #[cfg(feature = "tiered-cache")]
+    posting_cache: Option<(Arc<TieredReadCache>, TieredReadScope)>,
 }
 
 impl SpFreshProvider {
@@ -107,6 +119,8 @@ impl SpFreshProvider {
             scratch_root,
             limits,
             builder: None,
+            #[cfg(feature = "tiered-cache")]
+            posting_cache: None,
         })
     }
 
@@ -114,6 +128,47 @@ impl SpFreshProvider {
     pub fn with_builder(mut self, builder: SpFreshIndexBuilder) -> Self {
         self.builder = Some(builder);
         self
+    }
+
+    /// Share the node's block cache across remote postings in one access scope.
+    ///
+    /// Use a provider per read authorization. Open and search check that scope even
+    /// when the router can answer from heads alone. The caller binds each external
+    /// source to its authorized immutable version for the lifetime of the query.
+    #[cfg(feature = "tiered-cache")]
+    pub fn with_posting_cache(
+        mut self,
+        cache: Arc<TieredReadCache>,
+        access: TieredReadScope,
+    ) -> Self {
+        self.posting_cache = Some((cache, access));
+        self
+    }
+
+    fn remote_postings(
+        &self,
+        source: Arc<dyn vortex_io::VortexReadAt>,
+        manifest: Arc<PostingManifest>,
+    ) -> VortexResult<Arc<dyn vortex_io::VortexReadAt>> {
+        #[cfg(feature = "tiered-cache")]
+        if let Some((cache, access)) = &self.posting_cache {
+            let versioned_uri = source
+                .uri()
+                .cloned()
+                .ok_or_else(|| vortex_err!("A cached posting source requires a versioned URI"))?;
+            let identity = TieredObject {
+                access: access.clone(),
+                versioned_uri,
+                integrity: manifest.integrity().into(),
+                size: manifest.size,
+            };
+            return Ok(Arc::new(cache.reader(
+                identity,
+                source,
+                Arc::new(move |offset, data| manifest.verify(offset, data)),
+            )?));
+        }
+        Ok(Arc::new(VerifiedPostings { source, manifest }))
     }
 }
 
@@ -156,6 +211,18 @@ impl IndexProvider for SpFreshProvider {
         } else {
             None
         };
+        let read_authorization = external
+            .as_ref()
+            .and_then(|source| source.read_authorization());
+        #[cfg(feature = "tiered-cache")]
+        let read_authorization = combine_read_authorization(
+            external
+                .as_ref()
+                .and(self.posting_cache.as_ref())
+                .map(|(_, scope)| scope.read_authorization()),
+            read_authorization,
+        );
+        authorize_query(read_authorization.as_ref()).await?;
         validate_inventory(metadata, self.limits, external.is_some())?;
         let materialized = metadata
             .artifacts
@@ -210,10 +277,7 @@ impl IndexProvider for SpFreshProvider {
                 if source.size().await? != posting.size {
                     vortex_bail!("Pinned posting object has a different length");
                 }
-                Arc::new(VerifiedPostings {
-                    source,
-                    manifest: Arc::new(manifest),
-                }) as Arc<dyn vortex_io::VortexReadAt>
+                self.remote_postings(source, Arc::new(manifest))?
             } else {
                 // LocalArtifactLease has already verified the entire private copy.
                 RawIndex::local_postings(&root)?
@@ -228,6 +292,7 @@ impl IndexProvider for SpFreshProvider {
         };
         let dimension = NonZeroUsize::new(bundle.dimension as usize)
             .ok_or_else(|| vortex_err!("Zero SPFresh dimension"))?;
+        authorize_query(read_authorization.as_ref()).await?;
         Ok(Arc::new(SpFreshIndex {
             backend,
             _lease: lease,
@@ -235,6 +300,7 @@ impl IndexProvider for SpFreshProvider {
             bundle,
             rows,
             limits: self.limits,
+            read_authorization,
             spec: VectorSpec {
                 dimension,
                 metric: DistanceMetric::SquaredL2,
@@ -301,7 +367,6 @@ enum SearchBackend {
     },
 }
 
-#[derive(Debug)]
 struct SpFreshIndex {
     // Rust drops fields in declaration order: close native IO before releasing files.
     backend: SearchBackend,
@@ -310,7 +375,23 @@ struct SpFreshIndex {
     bundle: SpFreshBundle,
     rows: Vec<RowAddress>,
     limits: SpFreshLimits,
+    read_authorization: Option<Arc<ReadAuthorization>>,
     spec: VectorSpec,
+}
+
+impl fmt::Debug for SpFreshIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpFreshIndex")
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn authorize_query(authorize: Option<&Arc<ReadAuthorization>>) -> VortexResult<()> {
+    if let Some(authorize) = authorize {
+        authorize().await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -394,6 +475,7 @@ impl SpFreshIndex {
         options: QueryOptions,
         filter: &RowFilter,
     ) -> VortexResult<Vec<Vec<SearchHit>>> {
+        authorize_query(self.read_authorization.as_ref()).await?;
         let raw = match &self.backend {
             SearchBackend::Raw(raw) => raw,
             SearchBackend::RaBitQ { heads, index } => {
@@ -438,45 +520,49 @@ impl SpFreshIndex {
             .as_ref()
             .is_some_and(|mask| mask.iter().all(|byte| *byte == 0))
         {
+            authorize_query(self.read_authorization.as_ref()).await?;
             return Ok(vec![Vec::new(); queries.len() / self.spec.dimension.get()]);
         }
-        raw.search_filtered(
-            queries,
-            k,
-            options.max_check,
-            options.internal_results,
-            options.search_pages,
-            allowed.as_deref(),
-        )
-        .await?
-        .into_iter()
-        .map(|hits| {
-            let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
-            for (id, distance) in hits {
-                let row = self
-                    .rows
-                    .get(id as usize)
-                    .ok_or_else(|| vortex_err!("SPFresh ID outside mapping"))?;
-                if !filter.includes(*row) {
-                    vortex_bail!("SPFresh returned a row outside the filter");
+        let results = raw
+            .search_filtered(
+                queries,
+                k,
+                options.max_check,
+                options.internal_results,
+                options.search_pages,
+                allowed.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|hits| {
+                let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
+                for (id, distance) in hits {
+                    let row = self
+                        .rows
+                        .get(id as usize)
+                        .ok_or_else(|| vortex_err!("SPFresh ID outside mapping"))?;
+                    if !filter.includes(*row) {
+                        vortex_bail!("SPFresh returned a row outside the filter");
+                    }
+                    unique
+                        .entry(*row)
+                        .and_modify(|best| *best = best.min(distance))
+                        .or_insert(distance);
                 }
-                unique
-                    .entry(*row)
-                    .and_modify(|best| *best = best.min(distance))
-                    .or_insert(distance);
-            }
-            let mut hits = unique
-                .into_iter()
-                .map(|(row, distance)| SearchHit { row, distance })
-                .collect::<Vec<_>>();
-            hits.sort_unstable_by(|left, right| {
-                left.distance
-                    .total_cmp(&right.distance)
-                    .then(left.row.cmp(&right.row))
-            });
-            Ok(hits)
-        })
-        .collect()
+                let mut hits = unique
+                    .into_iter()
+                    .map(|(row, distance)| SearchHit { row, distance })
+                    .collect::<Vec<_>>();
+                hits.sort_unstable_by(|left, right| {
+                    left.distance
+                        .total_cmp(&right.distance)
+                        .then(left.row.cmp(&right.row))
+                });
+                Ok(hits)
+            })
+            .collect::<VortexResult<_>>()?;
+        authorize_query(self.read_authorization.as_ref()).await?;
+        Ok(results)
     }
 }
 
@@ -529,6 +615,7 @@ impl VectorIndex for SpFreshIndex {
             self.validate_query(query)?;
         }
         if queries.is_empty() {
+            authorize_query(self.read_authorization.as_ref()).await?;
             return Ok(Vec::new());
         }
         let flat = queries

@@ -44,6 +44,8 @@ use crate::scan::repeated_scan::RepeatedScan;
 use crate::scan::split_by::SplitBy;
 use crate::scan::splits::Splits;
 use crate::scan::splits::attempt_split_ranges;
+use crate::scan::tasks::empty_scan_tasks;
+use crate::scan::tasks::guard_delivery;
 
 /// Builder for scanning a [`LayoutReader`] into arrays, streams, iterators, or mapped outputs.
 ///
@@ -367,7 +369,7 @@ impl<A: 'static + Send> ScanBuilder<A> {
     pub fn build(self) -> VortexResult<Vec<BoxFuture<'static, VortexResult<Option<A>>>>> {
         // The ultimate short circuit
         if self.limit.is_some_and(|l| l == 0) {
-            return Ok(vec![]);
+            return Ok(empty_scan_tasks(self.layout_reader.read_authorization()));
         }
 
         self.prepare()?.execute(None)
@@ -377,7 +379,8 @@ impl<A: 'static + Send> ScanBuilder<A> {
     pub fn into_stream(
         self,
     ) -> VortexResult<impl Stream<Item = VortexResult<A>> + Send + 'static + use<A>> {
-        Ok(LazyScanStream::new(self))
+        let authorize = self.layout_reader.read_authorization();
+        Ok(guard_delivery(LazyScanStream::new(self), authorize))
     }
 
     /// Returns an [`Iterator`] using the session's runtime.

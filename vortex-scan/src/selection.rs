@@ -41,6 +41,24 @@ impl Selection {
         }
     }
 
+    /// Count selected rows within this absolute row range.
+    pub fn row_count_in(&self, range: &Range<u64>) -> u64 {
+        let len = range.end.saturating_sub(range.start);
+        if len == 0 {
+            return 0;
+        }
+        let intersecting_indices = |indices: &[u64]| {
+            indices_range(range, indices).map_or(0, |indices| indices.len() as u64)
+        };
+        match self {
+            Self::All => len,
+            Self::IncludeByIndex(indices) => intersecting_indices(indices),
+            Self::ExcludeByIndex(indices) => len - intersecting_indices(indices),
+            Self::IncludeRoaring(roaring) => roaring.range_cardinality(range.clone()),
+            Self::ExcludeRoaring(roaring) => len - roaring.range_cardinality(range.clone()),
+        }
+    }
+
     /// Extract the [`RowMask`] for the given range from this selection.
     pub fn row_mask(&self, range: &Range<u64>) -> RowMask {
         if range.start >= range.end {

@@ -104,6 +104,7 @@
 //! when it needs more bytes or a file size, and returns [`Footer`] once all required footer segments
 //! are available. [`VortexOpenOptions`] drives this state machine for ordinary file opens.
 
+mod access;
 mod counting;
 mod file;
 mod footer;

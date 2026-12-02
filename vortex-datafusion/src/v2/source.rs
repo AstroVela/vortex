@@ -122,6 +122,7 @@ use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::ProcessedProjection;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::stats::stats_set_to_df;
+use crate::output::deliver_batch;
 
 /// Builder for [`VortexDataSource`].
 ///
@@ -408,7 +409,8 @@ impl DataSource for VortexDataSource {
             .leftover_projection
             .as_ref()
             .map(|proj| proj.make_projector(&self.projected_schema))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
 
         // Defer the async DataSource::scan() call to the first poll of the stream.
         let stream = futures::stream::once(async move {
@@ -421,9 +423,13 @@ impl DataSource for VortexDataSource {
             // work (expression resolution, layout traversal, first I/O spawns). We use
             // try_flatten_unordered to poll multiple split streams concurrently so that
             // the next split is already warm when the current one finishes.
-            let scan_streams = scan.partitions().map(|split_result| {
-                let split = split_result?;
-                split.execute()
+            let scan_streams = scan.partitions().map(|split| {
+                split.and_then(|split| {
+                    let authorize = split.read_authorization();
+                    split
+                        .execute()
+                        .map(|arrays| arrays.map_ok(move |chunk| (chunk, authorize.clone())))
+                })
             });
 
             let handle = session.handle();
@@ -434,29 +440,26 @@ impl DataSource for VortexDataSource {
                     let target_field = Arc::clone(&projected_target_field);
                     handle.spawn_cpu(move || {
                         let mut ctx = session.create_execution_ctx();
-                        result.and_then(|chunk| {
+                        result.and_then(|(chunk, authorize)| {
                             let arrow = session.arrow().execute_arrow(
                                 chunk,
                                 Some(target_field.as_ref()),
                                 &mut ctx,
                             )?;
-                            Ok(RecordBatch::from(arrow.as_struct().clone()))
+                            Ok((RecordBatch::from(arrow.as_struct().clone()), authorize))
                         })
                     })
                 })
                 .buffered(num_partitions)
-                .map(|result| result.map_err(|e| DataFusionError::External(Box::new(e))));
-
-            // Apply leftover projection (expressions that couldn't be pushed into Vortex).
-            let stream = if let Some(projector) = leftover_projector {
-                stream
-                    .map(move |batch_result| {
-                        batch_result.and_then(|batch| projector.project_batch(&batch))
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+                .and_then(move |(batch, authorize)| {
+                    let projector = leftover_projector.clone();
+                    deliver_batch(authorize, move || match projector {
+                        Some(projector) => projector.project_batch(&batch),
+                        None => Ok(batch),
                     })
-                    .boxed()
-            } else {
-                stream.boxed()
-            };
+                })
+                .boxed();
 
             Ok::<_, DataFusionError>(stream)
         })

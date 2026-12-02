@@ -6,6 +6,7 @@ use std::pin::Pin;
 pub use adapter::*;
 pub use ext::*;
 use futures::Stream;
+use futures::future::BoxFuture;
 use futures::stream;
 use vortex_error::VortexResult;
 
@@ -14,6 +15,13 @@ use crate::dtype::DType;
 
 mod adapter;
 mod ext;
+
+/// Checks whether a read view still permits access to immutable data.
+///
+/// Capture the view's authorization in the callback so it is portable across
+/// task and thread boundaries. The callback, its future, and the guarded
+/// reader's methods can run on any executor worker.
+pub type ReadAuthorization = dyn Fn() -> BoxFuture<'static, VortexResult<()>> + Send + Sync;
 
 /// A stream of array chunks along with a DType.
 ///

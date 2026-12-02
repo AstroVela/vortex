@@ -29,6 +29,8 @@ use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
 use crate::scan::splits::Splits;
 use crate::scan::tasks::TaskContext;
+use crate::scan::tasks::empty_scan_tasks;
+use crate::scan::tasks::guard_delivery;
 use crate::scan::tasks::split_exec;
 
 /// A projected subset (by indices, range, and filter) of rows from a Vortex data source.
@@ -134,6 +136,9 @@ impl<A: 'static + Send> RepeatedScan<A> {
         };
         let row_range = intersect_ranges(self.row_range.as_ref(), row_range);
         let row_range = intersect_ranges(row_range.as_ref(), selection_range);
+        if self.limit == Some(0) || row_range.as_ref().is_some_and(Range::is_empty) {
+            return Ok(empty_scan_tasks(self.layout_reader.read_authorization()));
+        }
 
         let ranges = match &self.splits {
             Splits::Natural(vec) => {
@@ -141,9 +146,6 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 let splits_iter = match row_range {
                     None => Either::Left(vec.iter().copied()),
                     Some(range) => {
-                        if range.is_empty() {
-                            return Ok(Vec::new());
-                        }
                         let lo = vec.partition_point(|&x| x <= range.start);
                         let hi = vec.partition_point(|&x| x < range.end);
                         Either::Right(
@@ -158,16 +160,11 @@ impl<A: 'static + Send> RepeatedScan<A> {
             }
             Splits::Ranges(ranges) => Either::Right(match row_range {
                 None => Either::Left(ranges.iter().cloned()),
-                Some(range) => {
-                    if range.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    Either::Right(ranges.iter().filter_map(move |r| {
-                        let start = cmp::max(r.start, range.start);
-                        let end = cmp::min(r.end, range.end);
-                        (start < end).then_some(start..end)
-                    }))
-                }
+                Some(range) => Either::Right(ranges.iter().filter_map(move |r| {
+                    let start = cmp::max(r.start, range.start);
+                    let end = cmp::min(r.end, range.end);
+                    (start < end).then_some(start..end)
+                })),
             }),
         };
 
@@ -192,6 +189,9 @@ impl<A: 'static + Send> RepeatedScan<A> {
             }
         }
 
+        if tasks.is_empty() {
+            tasks = empty_scan_tasks(self.layout_reader.read_authorization());
+        }
         Ok(tasks)
     }
 
@@ -213,7 +213,10 @@ impl<A: 'static + Send> RepeatedScan<A> {
             stream.buffer_unordered(concurrency).boxed()
         };
 
-        Ok(stream.filter_map(|chunk| async move { chunk.transpose() }))
+        Ok(guard_delivery(
+            stream.filter_map(|chunk| async move { chunk.transpose() }),
+            self.layout_reader.read_authorization(),
+        ))
     }
 }
 

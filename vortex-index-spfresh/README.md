@@ -204,6 +204,20 @@ response version, object size, range, byte count and page hashes before scoring.
 Missing versions and corrupt pages fail the query. A local generation copies all
 ten artifacts and uses the checksum-verified posting descriptor.
 
+Enable the `tiered-cache` feature and configure `SpFreshProvider::with_posting_cache`
+to share a node cache across versioned posting reads. Pass a `TieredReadScope`
+with the read view's authorization and sharing domain. The authorization callback
+captures the view so scan and I/O workers can check it. Use the same
+`TieredReadCache` with Vortex's file opener for other verified object ranges.
+Give the node a private, exclusive cache directory under a trusted Unix path
+and set explicit RAM, disk and in-flight budgets. Use real directories owned by
+the process or root as ancestors. Shared writable ancestors require the sticky bit.
+A dispatched origin read keeps its permits until the source
+finishes, including when its caller cancels. The cache shares blocks across reads and joins adjacent
+missing blocks into ranges within the same read batch. Each origin GET is at
+most 1 MiB, subject to the configured limits. Every block in a response passes
+verification before the cache publishes any of them.
+
 The bridge constructs configuration internally. It never reads imported INI
 files, an original source directory, external delete maps, SPDK environment
 variables or dynamically named posting shards. Only fixed files exist in the
@@ -279,9 +293,8 @@ the same handle with different routing budgets while a read is pending.
    returns. Synchronous C callers use the same prepare and score functions.
 
 With an external posting, open finishes without issuing a posting GET. Routing,
-owner tables, row mappings and page hashes are still fully resident. The next
-cache milestone adds per-node coalescing of concurrent misses and an NVMe block
-cache under the same version-pinned reader.
+owner tables, row mappings and page hashes are still fully resident. The node's
+RAM and disk cache uses the same version-pinned reader.
 
 To exercise replacement on a versioned MinIO bucket, set
 `VORTEX_TEST_MINIO_ENDPOINT`, `VORTEX_TEST_MINIO_BUCKET`,
@@ -289,6 +302,11 @@ To exercise replacement on a versioned MinIO bucket, set
 `cargo test -p vortex-index-spfresh --features native minio_replacement -- --ignored`.
 The test writes two versions under a unique key and requires each query to read
 only its selected range. Use an isolated test bucket with lifecycle cleanup.
+With the same settings, run
+`cargo test -p vortex-index-spfresh --features tiered-cache minio_static_base -- --ignored --nocapture`
+for a 30,000-row static generation. The test stages versioned metadata in an
+empty directory, checks ranked results against the local seal, and records
+cold and hot posting reads across a cache reopen.
 
 The earlier mmap implementation's measurements are archived in the
 [posting view benchmark](POSTING_VIEW_BENCHMARK.md).
