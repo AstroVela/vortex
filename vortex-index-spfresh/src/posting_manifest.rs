@@ -112,6 +112,17 @@ impl PostingManifest {
         }
         Ok(())
     }
+
+    #[cfg(feature = "tiered-cache")]
+    pub(crate) fn verify(&self, offset: u64, data: &[u8]) -> VortexResult<()> {
+        self.check_range(offset, data.len())?;
+        self.verify_pages(offset, data)
+    }
+
+    #[cfg(feature = "tiered-cache")]
+    pub(crate) fn integrity(&self) -> String {
+        fingerprint(&self.bytes[16..48])
+    }
 }
 
 #[cfg(feature = "native")]

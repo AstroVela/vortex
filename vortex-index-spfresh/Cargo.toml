@@ -16,6 +16,7 @@ publish = false
 [features]
 default = []
 native = ["vortex-index/range-io", "dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:tokio", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
+tiered-cache = ["native", "vortex-io/tiered-cache"]
 
 [dependencies]
 base16ct.workspace = true

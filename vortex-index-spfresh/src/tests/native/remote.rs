@@ -1,28 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+#[cfg(feature = "tiered-cache")]
+use std::num::NonZeroUsize;
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(feature = "tiered-cache")]
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
+#[cfg(feature = "tiered-cache")]
+use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
+#[cfg(feature = "tiered-cache")]
+use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+#[cfg(feature = "tiered-cache")]
+use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+#[cfg(feature = "tiered-cache")]
+use vortex_file::OpenOptionsSessionExt;
+use vortex_index::Index;
+use vortex_index::IndexArtifact;
 use vortex_index::IndexProvider;
 use vortex_index::IndexStore;
+use vortex_index::RowFilter;
+use vortex_index::SearchHit;
+use vortex_index::VectorSearchOptions;
 use vortex_index::store::LocalIndexStore;
 use vortex_io::VortexReadAt;
 use vortex_io::object_store::ObjectStoreReadAt;
 use vortex_io::runtime::BlockingRuntime;
 use vortex_io::runtime::tokio::TokioRuntime;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredObject;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadCache;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadOptions;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadScope;
 
+use super::Control;
 use super::LIMITS;
 use super::filter;
 use super::options;
@@ -39,6 +66,10 @@ struct Trace {
 }
 
 impl VortexReadAt for Trace {
+    fn uri(&self) -> Option<&Arc<str>> {
+        self.source.uri()
+    }
+
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.source.size()
     }
@@ -56,7 +87,189 @@ impl VortexReadAt for Trace {
     }
 }
 
-async fn query_versions(s3: Option<(Arc<dyn ObjectStore>, String)>) -> VortexResult<()> {
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Direct,
+    #[cfg(feature = "tiered-cache")]
+    Tiered,
+}
+
+#[cfg(feature = "tiered-cache")]
+async fn close_cache(cache: Arc<TieredReadCache>) -> VortexResult<()> {
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Posting index still owns the node cache"))?
+        .close()
+        .await
+}
+
+#[cfg(feature = "tiered-cache")]
+async fn scan_vortex_file_with_same_cache(
+    root: &Path,
+    cache: &Arc<TieredReadCache>,
+    access: TieredReadScope,
+) -> VortexResult<()> {
+    let expected = ByteBuffer::from(std::fs::read(root.join("29.vortex"))?);
+    let origin = Arc::new(expected.clone());
+    let identity = TieredObject {
+        access,
+        versioned_uri: "fixture://data/29.vortex?version=1".into(),
+        integrity: format!(
+            "sha256:{:x}",
+            base16ct::HexDisplay(
+                ring::digest::digest(&ring::digest::SHA256, expected.as_slice()).as_ref(),
+            )
+        )
+        .into(),
+        size: expected.len() as u64,
+    };
+    let reader = cache.reader(
+        identity,
+        origin,
+        Arc::new(move |offset, data| {
+            let offset = usize::try_from(offset)?;
+            vortex_ensure!(
+                expected.as_slice().get(offset..offset + data.len()) == Some(data),
+                "Vortex file range does not match its fixture"
+            );
+            Ok(())
+        }),
+    )?;
+    let session = session(TokioRuntime::current())?;
+    let file = session.open_options().open(Arc::new(reader)).await?;
+    let ids = (0..128u16).map(|id| 2 * id).collect::<Vec<_>>();
+    let array = file.scan()?.into_array_stream()?.read_all().await?;
+    vortex_array::assert_arrays_eq!(
+        array,
+        super::data(&ids)?,
+        &mut session.create_execution_ctx()
+    );
+    Ok(())
+}
+
+struct PostingQuery<'a> {
+    root: &'a Path,
+    control: &'a Control,
+    posting: &'a IndexArtifact,
+    metadata_bytes: u64,
+    query: &'a [f32],
+    opts: &'a VectorSearchOptions,
+    filter: &'a RowFilter,
+    expected: &'a [SearchHit],
+}
+
+impl PostingQuery<'_> {
+    fn provider(&self) -> VortexResult<SpFreshProvider> {
+        SpFreshProvider::try_new(
+            self.root.join("scratch"),
+            SpFreshLimits {
+                max_materialized_bytes: self.metadata_bytes,
+                ..SpFreshLimits::default()
+            },
+        )
+    }
+
+    async fn open(
+        &self,
+        provider: &SpFreshProvider,
+        source: &Arc<Trace>,
+    ) -> VortexResult<Arc<dyn Index>> {
+        let pending = LocalIndexStore::prepare_open(
+            self.root.join("store"),
+            &self.control.generation,
+            &self.control.snapshot,
+            LIMITS,
+        )?;
+        let (store, metadata) = pending
+            .with_external_artifact(self.posting, Arc::clone(source) as Arc<dyn VortexReadAt>)?;
+        assert!(store.read(self.posting).await.is_err());
+        provider.open(&metadata, store).await
+    }
+
+    async fn search(&self, index: &dyn Index) -> VortexResult<Vec<SearchHit>> {
+        index
+            .as_vector()
+            .ok_or_else(|| vortex_err!("Remote vector index"))?
+            .search(self.query, self.opts, self.filter)
+            .await
+    }
+
+    async fn cold(
+        &self,
+        provider: &SpFreshProvider,
+        traced: &Arc<Trace>,
+        sound: bool,
+    ) -> VortexResult<Arc<dyn Index>> {
+        let index = self.open(provider, traced).await?;
+        assert!(traced.ranges.lock().is_empty());
+        let result = self.search(index.as_ref()).await;
+        if sound {
+            assert_eq!(result?, self.expected);
+        } else {
+            let message = result
+                .err()
+                .ok_or_else(|| vortex_err!("Accepted corrupt page"))?
+                .to_string();
+            assert!(
+                message.contains("posting page checksum mismatch"),
+                "{message}"
+            );
+        }
+        let reads = traced.ranges.lock();
+        assert_eq!(reads.len(), 1);
+        let (offset, len) = reads[0];
+        assert!(offset >= 4096 && len > 0 && (len as u64) < self.posting.size);
+        assert!(offset + len as u64 <= self.posting.size);
+        Ok(index)
+    }
+
+    #[cfg(feature = "tiered-cache")]
+    async fn assert_cached(&self, traced: &Arc<Trace>, sound: bool) -> VortexResult<()> {
+        let cache_dir = self.root.join("node-cache");
+        let options = TieredReadOptions {
+            memory_bytes: 128 * 1024,
+            disk_bytes: 16 * 1024 * 1024,
+            block_bytes: 4096,
+            in_flight_bytes: 16 * 1024,
+            max_range_bytes: 16 * 1024 * 1024,
+            concurrency: NonZeroUsize::MIN,
+        };
+        let scope = TieredReadScope::new(
+            "remote-fixture".into(),
+            Arc::new(|| futures::future::ready(Ok(())).boxed()),
+        )?;
+        let cache = Arc::new(TieredReadCache::open(&cache_dir, options).await?);
+        let provider = self
+            .provider()?
+            .with_posting_cache(Arc::clone(&cache), scope.clone());
+        let index = self.cold(&provider, traced, sound).await?;
+        if sound {
+            scan_vortex_file_with_same_cache(self.root, &cache, scope.clone()).await?;
+            assert_eq!(self.search(index.as_ref()).await?, self.expected);
+            assert_eq!(traced.ranges.lock().len(), 1);
+        }
+        drop(index);
+        drop(provider);
+        close_cache(cache).await?;
+        if sound {
+            let reopened = Arc::new(TieredReadCache::open(&cache_dir, options).await?);
+            let provider = self
+                .provider()?
+                .with_posting_cache(Arc::clone(&reopened), scope);
+            let index = self.open(&provider, traced).await?;
+            assert_eq!(self.search(index.as_ref()).await?, self.expected);
+            assert_eq!(traced.ranges.lock().len(), 1);
+            drop(index);
+            drop(provider);
+            close_cache(reopened).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn query_versions(
+    s3: Option<(Arc<dyn ObjectStore>, String)>,
+    mode: ReadMode,
+) -> VortexResult<()> {
     let root = tempfile::tempdir()?;
     let (local, metadata, control) =
         prepare(root.path(), &session(TokioRuntime::current())?).await?;
@@ -132,63 +345,38 @@ async fn query_versions(s3: Option<(Arc<dyn ObjectStore>, String)>) -> VortexRes
         .filter(|entry| entry.path != object.path)
         .map(|entry| entry.size)
         .sum();
-    let remote = SpFreshProvider::try_new(
-        root.path().join("scratch"),
-        SpFreshLimits {
-            max_materialized_bytes: metadata_bytes,
-            ..SpFreshLimits::default()
-        },
-    )?;
+    let trial = PostingQuery {
+        root: root.path(),
+        control: &control,
+        posting: &object,
+        metadata_bytes,
+        query: &query,
+        opts: &opts,
+        filter: &visibility,
+        expected: &expected,
+    };
     for (source, sound) in [(pinned, true), (wrong, false)] {
         let traced = Arc::new(Trace {
             source,
             ranges: Mutex::new(Vec::new()),
         });
-        let pending = LocalIndexStore::prepare_open(
-            root.path().join("store"),
-            &control.generation,
-            &control.snapshot,
-            LIMITS,
-        )?;
-        let (store, metadata) = pending
-            .with_external_artifact(&object, Arc::clone(&traced) as Arc<dyn VortexReadAt>)?;
-        assert!(store.read(&object).await.is_err());
-        let index = remote.open(&metadata, store).await?;
-        assert!(traced.ranges.lock().is_empty());
-        let result = index
-            .as_vector()
-            .ok_or_else(|| vortex_err!("Remote vector index"))?
-            .search(&query, &opts, &visibility)
-            .await;
-        if sound {
-            assert_eq!(result?, expected);
-        } else {
-            let message = result
-                .err()
-                .ok_or_else(|| vortex_err!("Accepted corrupt page"))?
-                .to_string();
-            assert!(
-                message.contains("posting page checksum mismatch"),
-                "{message}"
-            );
+        match mode {
+            ReadMode::Direct => {
+                trial.cold(&trial.provider()?, &traced, sound).await?;
+            }
+            #[cfg(feature = "tiered-cache")]
+            ReadMode::Tiered => trial.assert_cached(&traced, sound).await?,
         }
-        let reads = traced.ranges.lock();
-        assert_eq!(reads.len(), 1);
-        let (offset, len) = reads[0];
-        assert!(offset >= 4096 && len > 0 && (len as u64) < object.size);
-        assert!(offset + len as u64 <= object.size);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn sealed_open_reads_only_the_selected_posting_and_rejects_corruption() -> VortexResult<()> {
-    query_versions(None).await
+    query_versions(None, ReadMode::Direct).await
 }
 
-#[tokio::test]
-#[ignore = "requires an isolated versioned MinIO bucket"]
-async fn minio_replacement_keeps_the_pinned_posting_version() -> VortexResult<()> {
+fn minio_fixture() -> VortexResult<(Arc<dyn ObjectStore>, String)> {
     let setting =
         |k| std::env::var(k).map_err(|err| vortex_err!("MinIO fixture setting {k}: {err}"));
     let endpoint = setting("VORTEX_TEST_MINIO_ENDPOINT")?;
@@ -201,5 +389,18 @@ async fn minio_replacement_keeps_the_pinned_posting_version() -> VortexResult<()
         .with_region("us-east-1")
         .with_allow_http(true)
         .build()?;
-    query_versions(Some((Arc::new(s3), format!("{endpoint}/{bucket}")))).await
+    Ok((Arc::new(s3), format!("{endpoint}/{bucket}")))
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated versioned MinIO bucket"]
+async fn minio_replacement_keeps_the_pinned_posting_version() -> VortexResult<()> {
+    query_versions(Some(minio_fixture()?), ReadMode::Direct).await
+}
+
+#[cfg(feature = "tiered-cache")]
+#[tokio::test]
+#[ignore = "requires an isolated versioned MinIO bucket"]
+async fn minio_warm_disk_has_no_posting_gets_after_cache_restart() -> VortexResult<()> {
+    query_versions(Some(minio_fixture()?), ReadMode::Tiered).await
 }

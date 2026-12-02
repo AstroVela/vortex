@@ -27,6 +27,12 @@ use vortex_index::SearchMode;
 use vortex_index::VectorIndex;
 use vortex_index::VectorSearchOptions;
 use vortex_index::VectorSpec;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredObject;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadCache;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::tiered_read_at::TieredReadScope;
 
 use crate::SPFRESH_FORMAT_VERSION;
 use crate::SPFRESH_ID;
@@ -87,6 +93,8 @@ pub struct SpFreshProvider {
     scratch_root: PathBuf,
     limits: SpFreshLimits,
     builder: Option<SpFreshIndexBuilder>,
+    #[cfg(feature = "tiered-cache")]
+    posting_cache: Option<(Arc<TieredReadCache>, TieredReadScope)>,
 }
 
 impl SpFreshProvider {
@@ -107,6 +115,8 @@ impl SpFreshProvider {
             scratch_root,
             limits,
             builder: None,
+            #[cfg(feature = "tiered-cache")]
+            posting_cache: None,
         })
     }
 
@@ -114,6 +124,46 @@ impl SpFreshProvider {
     pub fn with_builder(mut self, builder: SpFreshIndexBuilder) -> Self {
         self.builder = Some(builder);
         self
+    }
+
+    /// Share the node's block cache across remote postings in one access scope.
+    ///
+    /// Use a provider per read authorization. The caller binds each external source
+    /// to its authorized immutable version for the lifetime of the query.
+    #[cfg(feature = "tiered-cache")]
+    pub fn with_posting_cache(
+        mut self,
+        cache: Arc<TieredReadCache>,
+        access: TieredReadScope,
+    ) -> Self {
+        self.posting_cache = Some((cache, access));
+        self
+    }
+
+    fn remote_postings(
+        &self,
+        source: Arc<dyn vortex_io::VortexReadAt>,
+        manifest: Arc<PostingManifest>,
+    ) -> VortexResult<Arc<dyn vortex_io::VortexReadAt>> {
+        #[cfg(feature = "tiered-cache")]
+        if let Some((cache, access)) = &self.posting_cache {
+            let versioned_uri = source
+                .uri()
+                .cloned()
+                .ok_or_else(|| vortex_err!("A cached posting source requires a versioned URI"))?;
+            let identity = TieredObject {
+                access: access.clone(),
+                versioned_uri,
+                integrity: manifest.integrity().into(),
+                size: manifest.size,
+            };
+            return Ok(Arc::new(cache.reader(
+                identity,
+                source,
+                Arc::new(move |offset, data| manifest.verify(offset, data)),
+            )?));
+        }
+        Ok(Arc::new(VerifiedPostings { source, manifest }))
     }
 }
 
@@ -210,10 +260,7 @@ impl IndexProvider for SpFreshProvider {
                 if source.size().await? != posting.size {
                     vortex_bail!("Pinned posting object has a different length");
                 }
-                Arc::new(VerifiedPostings {
-                    source,
-                    manifest: Arc::new(manifest),
-                }) as Arc<dyn vortex_io::VortexReadAt>
+                self.remote_postings(source, Arc::new(manifest))?
             } else {
                 // LocalArtifactLease has already verified the entire private copy.
                 RawIndex::local_postings(&root)?

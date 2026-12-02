@@ -204,6 +204,14 @@ response version, object size, range, byte count and page hashes before scoring.
 Missing versions and corrupt pages fail the query. A local generation copies all
 ten artifacts and uses the checksum-verified posting descriptor.
 
+Enable the `tiered-cache` feature and configure `SpFreshProvider::with_posting_cache`
+to share a node cache across versioned posting reads. Pass a `TieredReadScope`
+with the read view's authorization and sharing domain. Use the same
+`TieredReadCache` with Vortex's file opener for other verified object ranges.
+Give the node an exclusive cache directory and explicit RAM, disk and in-flight
+budgets. The cache shares in-flight blocks and verifies disk and source bytes
+before handing them to the scorer.
+
 The bridge constructs configuration internally. It never reads imported INI
 files, an original source directory, external delete maps, SPDK environment
 variables or dynamically named posting shards. Only fixed files exist in the
