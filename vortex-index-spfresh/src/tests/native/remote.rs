@@ -421,6 +421,7 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
         ],
         [true; 9]
     );
+    drop(scoped_source);
     drop(file);
     drop(opened);
     close_cache(cache).await

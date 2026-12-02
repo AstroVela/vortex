@@ -88,7 +88,6 @@ use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::projection::ProjectionExprs;
-use datafusion_physical_expr::projection::Projector;
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::DisplayFormatType;
@@ -111,7 +110,6 @@ use vortex::expr::pack;
 use vortex::expr::root;
 use vortex::expr::stats::Precision;
 use vortex::expr::transform::replace;
-use vortex::io::ReadAuthorization;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::DataSourceRef;
 use vortex::scan::ScanRequest;
@@ -124,6 +122,7 @@ use crate::convert::exprs::ExpressionConvertor;
 use crate::convert::exprs::ProcessedProjection;
 use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::stats::stats_set_to_df;
+use crate::output::deliver_batch;
 
 /// Builder for [`VortexDataSource`].
 ///
@@ -454,7 +453,11 @@ impl DataSource for VortexDataSource {
                 .buffered(num_partitions)
                 .map_err(|e| DataFusionError::External(Box::new(e)))
                 .and_then(move |(batch, authorize)| {
-                    deliver_batch(batch, authorize, leftover_projector.clone())
+                    let projector = leftover_projector.clone();
+                    deliver_batch(authorize, move || match projector {
+                        Some(projector) => projector.project_batch(&batch),
+                        None => Ok(batch),
+                    })
                 })
                 .boxed();
 
@@ -654,28 +657,6 @@ impl DataSource for VortexDataSource {
     }
 }
 
-async fn deliver_batch(
-    mut batch: RecordBatch,
-    authorize: Option<Arc<ReadAuthorization>>,
-    projector: Option<Arc<Projector>>,
-) -> DFResult<RecordBatch> {
-    if let Some(projector) = projector {
-        if let Some(authorize) = &authorize {
-            authorize()
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        }
-        batch = projector.project_batch(&batch)?;
-    }
-    // Earlier conversions can complete while a batch is still buffered.
-    if let Some(authorize) = authorize {
-        authorize()
-            .await
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    }
-    Ok(batch)
-}
-
 /// Convert a Vortex [`Option<Precision>`] to a DataFusion
 /// [`DataFusionPrecision`].
 ///
@@ -685,48 +666,5 @@ fn estimate_to_df_precision(est: &Precision<u64>) -> DFPrecision<usize> {
         Precision::Exact(v) => DFPrecision::Exact(usize::try_from(*v).unwrap_or(usize::MAX)),
         Precision::Inexact(v) => DFPrecision::Inexact(usize::try_from(*v).unwrap_or(usize::MAX)),
         Precision::Absent => DFPrecision::Absent,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-
-    use futures::FutureExt;
-    use futures::future;
-    use futures::stream;
-    use vortex::error::vortex_err;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn revoked_partition_cannot_deliver_buffered_arrow_batch() -> DFResult<()> {
-        let allowed = Arc::new(AtomicBool::new(true));
-        let authorize: Arc<ReadAuthorization> = Arc::new({
-            let allowed = Arc::clone(&allowed);
-            move || {
-                let result = if allowed.load(Ordering::Acquire) {
-                    Ok(())
-                } else {
-                    Err(vortex_err!("DataFusion read view revoked"))
-                };
-                future::ready(result).boxed()
-            }
-        });
-        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
-        let stream = stream::iter([batch.clone(), batch])
-            .map(future::ready)
-            .buffered(2)
-            .then(|batch| deliver_batch(batch, Some(Arc::clone(&authorize)), None));
-        futures::pin_mut!(stream);
-
-        assert!(stream.next().await.transpose()?.is_some());
-        allowed.store(false, Ordering::Release);
-        let result = stream.next().await.transpose();
-        assert!(
-            result.is_err_and(|error| error.to_string().contains("DataFusion read view revoked"))
-        );
-        Ok(())
     }
 }

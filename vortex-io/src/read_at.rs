@@ -10,6 +10,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream;
 use vortex_array::buffer::BufferHandle;
+pub use vortex_array::stream::ReadAuthorization;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
@@ -163,13 +164,6 @@ pub trait VortexReadAt: Send + Sync + 'static {
         .boxed()
     }
 }
-
-/// Checks whether a read view still permits access to its immutable object.
-///
-/// Capture the view's authorization in the callback so it is portable across
-/// task and thread boundaries. The callback, its future, and the guarded
-/// reader's methods can run on any executor worker.
-pub type ReadAuthorization = dyn Fn() -> BoxFuture<'static, VortexResult<()>> + Send + Sync;
 
 /// Require both authorizations when attaching one reader to another.
 pub fn combine_read_authorization(

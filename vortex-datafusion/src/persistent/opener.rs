@@ -61,6 +61,7 @@ use crate::convert::exprs::make_vortex_predicate;
 use crate::convert::schema::calculate_physical_schema;
 use crate::metrics::PARTITION_LABEL;
 use crate::metrics::PATH_LABEL;
+use crate::output::deliver_batch;
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::stream::PrunableStream;
@@ -130,7 +131,8 @@ impl FileOpener for VortexOpener {
 
         let reader =
             InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
-        let scoped = reader.read_authorization().is_some();
+        let authorize = reader.read_authorization();
+        let scoped = authorize.is_some();
 
         let mut file_pruning_predicate = self.file_pruning_predicate.clone();
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
@@ -327,7 +329,7 @@ impl FileOpener for VortexOpener {
 
             let leftover_projection = leftover_projection
                 .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
-            let projector = leftover_projection.make_projector(&stream_schema)?;
+            let projector = Arc::new(leftover_projection.make_projector(&stream_schema)?);
 
             let create_layout = || {
                 vxf.layout_reader()
@@ -471,20 +473,23 @@ impl FileOpener for VortexOpener {
                         file.object_meta.location
                     ))))
                 })
-                .map(move |batch| {
-                    let batch = if projector.projection().as_ref().is_empty() {
-                        batch
-                    } else {
-                        batch.and_then(|b| projector.project_batch(&b))
-                    }?;
-
-                    let (_, columns, row_count) = batch.into_parts();
-                    RecordBatch::try_new_with_options(
-                        Arc::clone(&output_schema),
-                        columns,
-                        &RecordBatchOptions::new().with_row_count(Some(row_count)),
-                    )
-                    .map_err(Into::into)
+                .and_then(move |batch| {
+                    let projector = Arc::clone(&projector);
+                    let schema = Arc::clone(&output_schema);
+                    deliver_batch(authorize.clone(), move || {
+                        let batch = if projector.projection().as_ref().is_empty() {
+                            batch
+                        } else {
+                            projector.project_batch(&batch)?
+                        };
+                        let (_, columns, row_count) = batch.into_parts();
+                        RecordBatch::try_new_with_options(
+                            schema,
+                            columns,
+                            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+                        )
+                        .map_err(Into::into)
+                    })
                 })
                 .boxed();
 
