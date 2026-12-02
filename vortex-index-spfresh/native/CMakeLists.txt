@@ -47,6 +47,12 @@ add_executable(spfresh_benchmark EXCLUDE_FROM_ALL benchmark.cpp bridge.cpp)
 target_compile_definitions(spfresh_benchmark PRIVATE VORTEX_SPFRESH_BENCHMARK)
 target_link_libraries(spfresh_benchmark PRIVATE spfresh_core)
 
+# Opt-in replay probe for the sealed filtered posting shortlist experiment.
+add_library(spfresh_posting_swap_probe SHARED EXCLUDE_FROM_ALL posting_swap_probe.cpp bridge.cpp)
+target_compile_definitions(spfresh_posting_swap_probe PRIVATE VORTEX_SPFRESH_TESTING)
+target_link_libraries(spfresh_posting_swap_probe PRIVATE spfresh_core)
+target_link_options(spfresh_posting_swap_probe PRIVATE -Wl,--no-undefined)
+
 enable_testing()
 add_executable(spfresh_logging_tests logging_tests.cpp)
 target_link_libraries(spfresh_logging_tests PRIVATE spfresh_core)

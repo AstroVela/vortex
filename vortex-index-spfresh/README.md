@@ -494,6 +494,55 @@ These synthetic native-ID masks are benchmark inputs, not attribute predicates.
 spfresh_benchmark bridge-filter NATIVE_ROOT QUERIES.f32bin ROWS K MAX_CHECK INTERNAL_RESULTS POSTING_PAGES WARMUP_ROUNDS ROUNDS OUTPUT.csv FILTER_STRIDE
 ```
 
+### Two-slot replacements for clustered filters
+
+The opt-in replay opens the sealed 30,000-row SIFT input at DuckLake snapshot
+130 and index revision 2. Its native control reproduced the ordered hits,
+posting IDs and counters for all 408 queries. The control report SHA-256 was
+`9796b8545346eae3666eed74f1b9abc463e9a93b6adbd694e71cbe5193be1749`.
+[Signed input and control](https://github.com/AstroVela/ducklake/pull/119)
+
+The variants replay up to two replacements within each full ranked shortlist.
+They retain every allowed row covered by the previous shortlist and choose
+among heads that add coverage. The three orders prioritize head distance,
+new row count, or new row weight. The weight is inverse replica count times
+the inverse square of `1 + nearest owning head rank / 64`, using zero-based
+ranks. Recall is computed from the exact Float32 vectors reachable by each
+shortlist. This evaluation uses 4,096 checks, 64 slots and 12 pages per posting.
+
+| Clustered rows and zero-based query | Control | Nearest | Coverage | Weighted coverage | Two-slot oracle retaining coverage | Two-slot oracle on the distance and coverage frontier |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256, 21 | 0.6 | 0.6 | 0.6 | 0.7 | 0.9 | 0.8 |
+| 512, 8 | 0.5 | 0.5 | 0.6 | 0.5 | 0.9 | 0.8 |
+| 512, 11 | 0.7 | 0.8 | 0.8 | 0.8 | 0.9 | 0.8 |
+| 512, 18 | 0.6 | 0.6 | 0.7 | 0.8 | 0.9 | 0.7 |
+| 512, 22 | 0.5 | 0.5 | 0.5 | 0.5 | 0.9 | 0.6 |
+
+Of 211 full ranked shortlists, each variant changed 139. All three preserved
+the exact reachable recall of the previously passing queries or improved it.
+Weighted coverage passed two of the five target queries. The adoption gate
+requires all five at Recall@10 of at least 0.8 and zero new failures in the full matrix.
+
+The retaining oracle can choose any additions and proves that two redundant
+slots suffice for 0.9 on each target. The frontier oracle chooses any removals
+from two distinct original slots. At each step it admits only additions that
+are undominated by head distance and newly covered row count against the
+current shortlist. Even with exact recall to choose from that frontier,
+queries 18 and 22 remain below 0.8.
+
+The replay requires Python 3.11 or later, NumPy, and the archived native plan
+from the signed input.
+The plan records the ordered `points`, the little-endian hex allow bitmaps in
+`masks` and the `affinity` list. A JSON null mask denotes the unrestricted
+group. Use the matching sealed `native` directory for `NATIVE_ROOT`.
+
+```sh
+taskset -c 6-11 cmake --build "$VORTEX_SPFRESH_NATIVE" --target spfresh_posting_swap_probe
+taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
+  --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
+  --probe "$VORTEX_SPFRESH_NATIVE/libspfresh_posting_swap_probe.so" > posting-swap-proof.json
+```
+
 ## RaBitQ coarse search and lazy reranking (bundle version 2)
 
 The static builder can retain the existing SPFresh BKT navigation and original
