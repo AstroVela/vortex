@@ -6,17 +6,27 @@
 use std::fs::File;
 use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
+#[cfg(unix)]
+use std::io::ErrorKind;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::path::absolute;
 use std::pin::pin;
+use std::ptr;
 use std::sync::Arc;
+use std::sync::Weak;
 
+#[cfg(unix)]
+use async_fs::unix::DirBuilderExt;
 use bytes::Bytes;
 use foyer::BlockEngineConfig;
 use foyer::DeviceBuilder;
@@ -30,6 +40,7 @@ use futures::future;
 use futures::future::BoxFuture;
 use futures::future::Either;
 use futures::stream;
+use parking_lot::Mutex;
 use ring::digest;
 use slatedb_common::single_flight::SingleFlight;
 use tokio::runtime::Handle;
@@ -45,6 +56,7 @@ use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::CoalesceConfig;
 use crate::ReadAuthorization;
@@ -140,6 +152,7 @@ pub struct TieredReadCache {
     in_flight: SingleFlight<Vec<u8>, Bytes>,
     remote_bytes: Arc<Semaphore>,
     remote_requests: Arc<Semaphore>,
+    sources: Mutex<HashMap<usize, Weak<SourceSlots>>>,
     options: TieredReadOptions,
     runtime: Handle,
     directory_lock: Option<File>,
@@ -155,6 +168,8 @@ impl std::fmt::Debug for TieredReadCache {
 
 impl TieredReadCache {
     /// Open an exclusively owned private Unix cache directory and recover intact disk entries.
+    /// Its path must use real directories owned by this process or root, with writable
+    /// ancestors protected by the sticky bit. Missing directories are created as owner-only.
     pub async fn open(directory: &Path, options: TieredReadOptions) -> VortexResult<Self> {
         vortex_ensure!(
             cfg!(unix),
@@ -182,21 +197,7 @@ impl TieredReadCache {
     }
 
     async fn open_storage(directory: PathBuf, options: TieredReadOptions) -> VortexResult<Self> {
-        let mut create = tokio::fs::DirBuilder::new();
-        create.recursive(true);
-        #[cfg(unix)]
-        create.mode(0o700);
-        create.create(&directory).await?;
-        #[cfg(unix)]
-        {
-            let entry = tokio::fs::symlink_metadata(&directory).await?;
-            vortex_ensure!(
-                entry.is_dir()
-                    && entry.permissions().mode() & 0o077 == 0
-                    && entry.uid() == rustix::process::geteuid().as_raw(),
-                "Vortex cache directory must be private to its owner and owned by this process"
-            );
-        }
+        let directory = prepare_cache_directory(directory).await?;
         let lock = open_private_cache_file(&directory.join("owner.lock"))?;
         lock.try_lock()
             .map_err(|e| vortex_err!("Cannot lock Vortex cache directory: {e}"))?;
@@ -234,6 +235,7 @@ impl TieredReadCache {
             in_flight: SingleFlight::new(),
             remote_bytes: Arc::new(Semaphore::new(options.in_flight_bytes)),
             remote_requests: Arc::new(Semaphore::new(options.concurrency.get())),
+            sources: Mutex::default(),
             options,
             runtime: Handle::current(),
             directory_lock: Some(lock),
@@ -271,6 +273,7 @@ impl TieredReadCache {
     ///
     /// The source must keep that authorization live for each read. The verifier
     /// must check the same block bytes described by the identity's integrity digest.
+    /// Attachments sharing the same source instance also share its concurrency limit.
     /// Dispatched source futures may finish on the cache's runtime after the caller cancels.
     pub fn reader(
         self: &Arc<Self>,
@@ -304,11 +307,7 @@ impl TieredReadCache {
             "vortex-verified://{}",
             base16ct::lower::encode_string(identity.as_ref())
         );
-        let source_limit = self
-            .options
-            .concurrency
-            .get()
-            .min(source.concurrency().max(1));
+        let source_slots = self.source_slots(&source);
         Ok(TieredReadAt {
             cache: Arc::clone(self),
             identity,
@@ -316,10 +315,107 @@ impl TieredReadCache {
             size: object.size,
             authorize,
             source,
-            source_slots: Arc::new(Semaphore::new(source_limit)),
+            source_slots,
             verify,
         })
     }
+
+    fn source_slots(self: &Arc<Self>, source: &Arc<dyn VortexReadAt>) -> Arc<SourceSlots> {
+        let limit = self
+            .options
+            .concurrency
+            .get()
+            .min(source.concurrency().max(1));
+        let key = Arc::as_ptr(source).cast::<()>().addr();
+        let mut sources = self.sources.lock();
+        if let Some(existing) = sources.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+
+        let slots = Arc::new(SourceSlots {
+            cache: Arc::downgrade(self),
+            key,
+            permits: Arc::new(Semaphore::new(limit)),
+        });
+        sources.insert(key, Arc::downgrade(&slots));
+        slots
+    }
+}
+
+struct SourceSlots {
+    cache: Weak<TieredReadCache>,
+    key: usize,
+    permits: Arc<Semaphore>,
+}
+
+impl Drop for SourceSlots {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade() {
+            let mut sources = cache.sources.lock();
+            // A new attachment can replace this weak entry before Drop acquires the lock.
+            if sources
+                .get(&self.key)
+                .is_some_and(|slots| ptr::eq(slots.as_ptr(), self))
+            {
+                sources.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn prepare_cache_directory(directory: PathBuf) -> VortexResult<PathBuf> {
+    let directory = absolute(directory)?;
+    let uid = rustix::process::geteuid().as_raw();
+    let mut create = async_fs::DirBuilder::new();
+    create.mode(0o700);
+    let mut current = PathBuf::new();
+
+    for component in directory.components() {
+        vortex_ensure!(
+            matches!(component, Component::RootDir | Component::Normal(_)),
+            "Vortex cache path must use direct directory components"
+        );
+        current.push(component);
+        let entry = match async_fs::symlink_metadata(&current).await {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Err(err) = create.create(&current).await
+                    && err.kind() != ErrorKind::AlreadyExists
+                {
+                    return Err(err.into());
+                }
+                async_fs::symlink_metadata(&current).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let mode = entry.permissions().mode();
+        if current == directory {
+            vortex_ensure!(
+                entry.is_dir() && mode & 0o077 == 0 && entry.uid() == uid,
+                "Vortex cache directory must be private to its owner and owned by this process"
+            );
+        } else {
+            // Foyer reopens its device by path. Check each ancestor before using it
+            // to resolve its child so another account cannot swap a checked directory.
+            vortex_ensure!(
+                entry.is_dir()
+                    && (entry.uid() == 0 || entry.uid() == uid)
+                    && (mode & 0o022 == 0 || mode & 0o1000 != 0),
+                "Vortex cache path requires a stable, owner-managed ancestor: {}",
+                current.display()
+            );
+        }
+    }
+    Ok(directory)
+}
+
+#[cfg(not(unix))]
+async fn prepare_cache_directory(directory: PathBuf) -> VortexResult<PathBuf> {
+    Err(vortex_err!(
+        "Private tiered cache storage requires a Unix filesystem: {}",
+        directory.display()
+    ))
 }
 
 fn open_private_cache_file(path: &Path) -> VortexResult<File> {
@@ -369,7 +465,7 @@ pub struct TieredReadAt {
     size: u64,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
-    source_slots: Arc<Semaphore>,
+    source_slots: Arc<SourceSlots>,
     verify: Arc<BlockVerifier>,
 }
 
@@ -479,7 +575,7 @@ impl TieredReadAt {
             .acquire()
             .await
             .map_err(|e| vortex_err!("Vortex tiered source slots: {e}"))?;
-        let source_slot = Arc::clone(&self.source_slots)
+        let source_slot = Arc::clone(&self.source_slots.permits)
             .acquire_owned()
             .await
             .map_err(|e| vortex_err!("Vortex tiered attachment slots: {e}"))?;

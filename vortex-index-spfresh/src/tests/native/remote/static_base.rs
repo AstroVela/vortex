@@ -86,7 +86,7 @@ async fn open_cache(root: &Path) -> VortexResult<Arc<TieredReadCache>> {
 async fn minio_static_base_reads_only_its_working_set() -> VortexResult<()> {
     let (s3, namespace) = minio_fixture()?;
     let origin = tempfile::tempdir()?;
-    let query_node = tempfile::tempdir()?;
+    let query_node = super::private_tempdir()?;
     let (store, metadata, control, query) =
         prepare_multipage(origin.path(), &session(TokioRuntime::current())?).await?;
     let mut opts = options(5)?;

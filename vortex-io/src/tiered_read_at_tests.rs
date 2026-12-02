@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::env;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ const BLOCK: usize = 4096;
 fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(env::temp_dir().canonicalize()?)
 }
 
 fn options() -> VortexResult<TieredReadOptions> {
@@ -309,7 +310,7 @@ async fn nested_tiered_origins_are_rejected() -> VortexResult<()> {
 
 #[tokio::test]
 async fn storage_is_private_and_shared_directories_are_rejected() -> VortexResult<()> {
-    let root = tempfile::tempdir()?;
+    let root = private_tempdir()?;
     let dir = root.path().join("new-cache");
     TieredReadCache::open(&dir, options()?)
         .await?
@@ -338,6 +339,19 @@ async fn storage_is_private_and_shared_directories_are_rejected() -> VortexResul
     let reopen = TieredReadCache::open(&dir, options()?).await;
     assert!(reopen.is_err_and(|error| error.to_string().contains("Cannot open Vortex cache file")));
     assert_eq!(std::fs::read(target)?, b"unrelated file");
+
+    let shared = root.path().join("shared");
+    std::fs::create_dir(&shared)?;
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777))?;
+    let unsafe_path = shared.join("cache");
+    let opened = TieredReadCache::open(&unsafe_path, options()?).await;
+    assert!(opened.is_err_and(|error| error.to_string().contains("owner-managed ancestor")));
+    assert!(!unsafe_path.exists());
+
+    let alias = root.path().join("alias");
+    symlink(root.path(), &alias)?;
+    let opened = TieredReadCache::open(&alias.join("cache"), options()?).await;
+    assert!(opened.is_err_and(|error| error.to_string().contains("owner-managed ancestor")));
     Ok(())
 }
 
@@ -408,12 +422,12 @@ async fn cancelled_read_holds_node_permits_until_source_io_settles() -> VortexRe
 }
 
 #[tokio::test]
-async fn disjoint_cloned_reads_share_the_attached_source_limit() -> VortexResult<()> {
+async fn disjoint_reads_share_the_origin_limit_across_attachments() -> VortexResult<()> {
     let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::with_concurrency(1);
     let reader = source.attach(&cache, "shared", "obj?v=1")?;
-    let other = reader.clone();
+    let other = source.attach(&cache, "other-view", "obj?v=1")?;
     let (release, gate) = oneshot::channel();
     *source.gate.lock() = Some(gate);
     let mut first = reader.read_at(0, 1, Alignment::none());
@@ -436,6 +450,7 @@ async fn disjoint_cloned_reads_share_the_attached_source_limit() -> VortexResult
     assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
     drop(reader);
     drop(other);
+    assert!(cache.sources.lock().is_empty());
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding reader"))?
         .close()

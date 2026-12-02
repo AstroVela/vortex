@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -12,10 +11,11 @@ use vortex::error::VortexResult;
 use vortex::io::CoalesceConfig;
 use vortex::io::ReadAuthorization;
 use vortex::io::VortexReadAt;
+use vortex::io::read_at_bounded;
 
 use crate::stream::VortexCudaStream;
 
-/// A wrapper that uses an allocator to produce the returned buffer handle.
+/// A reader that delivers buffers on the CUDA device.
 #[derive(Clone)]
 pub struct CopyDeviceReadAt<T: VortexReadAt + Clone> {
     read: T,
@@ -35,10 +35,6 @@ impl<T: VortexReadAt + Clone> VortexReadAt for CopyDeviceReadAt<T> {
 
     fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
         self.read.read_authorization()
-    }
-
-    fn max_read_size(&self) -> Option<NonZeroUsize> {
-        self.read.max_read_size()
     }
 
     fn uses_tiered_cache(&self) -> bool {
@@ -66,7 +62,7 @@ impl<T: VortexReadAt + Clone> VortexReadAt for CopyDeviceReadAt<T> {
         let read = self.read.clone();
         let stream = self.stream.clone();
         async move {
-            let handle = read.read_at(offset, length, alignment).await?;
+            let handle = read_at_bounded(&read, offset, length, alignment).await?;
             let handle = if handle.is_on_device() {
                 handle
             } else {

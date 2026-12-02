@@ -209,8 +209,10 @@ to share a node cache across versioned posting reads. Pass a `TieredReadScope`
 with the read view's authorization and sharing domain. The authorization callback
 captures the view so scan and I/O workers can check it. Use the same
 `TieredReadCache` with Vortex's file opener for other verified object ranges.
-Give the node a private, exclusive cache directory and explicit RAM, disk and
-in-flight budgets. A dispatched origin read keeps its permits until the source
+Give the node a private, exclusive cache directory under a trusted Unix path
+and set explicit RAM, disk and in-flight budgets. Use real directories owned by
+the process or root as ancestors. Shared writable ancestors require the sticky bit.
+A dispatched origin read keeps its permits until the source
 finishes, including when its caller cancels. The cache shares blocks across reads and joins adjacent
 missing blocks into ranges within the same read batch. Each origin GET is at
 most 1 MiB, subject to the configured limits. Every block in a response passes

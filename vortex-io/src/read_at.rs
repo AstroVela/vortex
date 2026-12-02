@@ -191,6 +191,8 @@ pub fn combine_read_authorization(
 }
 
 /// Read a contiguous logical range while respecting the source's single-call limit.
+///
+/// If the range requires several calls, assemble the pieces into one aligned host buffer.
 pub async fn read_at_bounded(
     reader: &dyn VortexReadAt,
     offset: u64,

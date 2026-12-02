@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::env;
+use std::io;
 #[cfg(feature = "tiered-cache")]
 use std::io::Read;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "tiered-cache")]
@@ -143,6 +146,12 @@ enum ReadMode {
     Tiered,
 }
 
+fn private_tempdir() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(env::temp_dir().canonicalize()?)
+}
+
 #[cfg(feature = "tiered-cache")]
 async fn close_cache(cache: Arc<TieredReadCache>) -> VortexResult<()> {
     Arc::into_inner(cache)
@@ -221,7 +230,7 @@ async fn scan_vortex_file_with_same_cache(
 #[cfg(feature = "tiered-cache")]
 #[tokio::test]
 async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult<()> {
-    let root = tempfile::tempdir()?;
+    let root = private_tempdir()?;
     let session = session(TokioRuntime::current())?.with::<MultiFileSession>();
     super::snapshot(root.path(), &session).await?;
     let mut limits = cache_options();
@@ -493,7 +502,7 @@ async fn query_versions(
     s3: Option<(Arc<dyn ObjectStore>, String)>,
     mode: ReadMode,
 ) -> VortexResult<()> {
-    let root = tempfile::tempdir()?;
+    let root = private_tempdir()?;
     let (local, metadata, control) =
         prepare(root.path(), &session(TokioRuntime::current())?).await?;
     let engine = provider(root.path())?;
@@ -616,7 +625,7 @@ async fn sealed_open_reads_only_the_selected_posting_and_rejects_corruption() ->
 #[cfg(feature = "tiered-cache")]
 #[tokio::test]
 async fn revoked_view_cannot_return_a_head_only_result() -> VortexResult<()> {
-    let root = tempfile::tempdir()?;
+    let root = private_tempdir()?;
     const HEADS: usize = 224;
     let (store, metadata, control) = super::builder::prepare_with_options(
         root.path(),
@@ -745,8 +754,7 @@ async fn revoked_view_cannot_return_a_head_only_result() -> VortexResult<()> {
 }
 
 fn minio_fixture() -> VortexResult<(Arc<dyn ObjectStore>, String)> {
-    let setting =
-        |k| std::env::var(k).map_err(|err| vortex_err!("MinIO fixture setting {k}: {err}"));
+    let setting = |k| env::var(k).map_err(|err| vortex_err!("MinIO fixture setting {k}: {err}"));
     let endpoint = setting("VORTEX_TEST_MINIO_ENDPOINT")?;
     let bucket = setting("VORTEX_TEST_MINIO_BUCKET")?;
     let s3 = AmazonS3Builder::new()
