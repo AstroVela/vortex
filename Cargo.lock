@@ -10899,6 +10899,7 @@ dependencies = [
  "pin-project-lite",
  "ring",
  "rstest",
+ "rustix",
  "slatedb-common",
  "smol",
  "tempfile",

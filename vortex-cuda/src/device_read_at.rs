@@ -67,13 +67,15 @@ impl<T: VortexReadAt + Clone> VortexReadAt for CopyDeviceReadAt<T> {
         let stream = self.stream.clone();
         async move {
             let handle = read.read_at(offset, length, alignment).await?;
-            if handle.is_on_device() {
-                return Ok(handle);
+            let handle = if handle.is_on_device() {
+                handle
+            } else {
+                stream.copy_to_device(handle.as_host().clone())?.await?
+            };
+            if let Some(authorize) = read.read_authorization() {
+                authorize().await?;
             }
-
-            let host_buffer = handle.as_host().clone();
-
-            stream.copy_to_device(host_buffer)?.await
+            Ok(handle)
         }
         .boxed()
     }

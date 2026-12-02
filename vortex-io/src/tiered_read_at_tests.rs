@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::num::NonZeroUsize;
+use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -24,14 +25,9 @@ use super::*;
 const BLOCK: usize = 4096;
 
 fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
-    #[cfg(unix)]
-    {
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-    }
-    #[cfg(not(unix))]
-    tempfile::tempdir()
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
 }
 
 fn options() -> VortexResult<TieredReadOptions> {
@@ -284,22 +280,11 @@ async fn capped_origin_accepts_batches_and_blocks_larger_than_the_cap() -> Vorte
 }
 
 #[tokio::test]
-async fn caller_scope_authorizes_cold_reads_and_nested_origins_are_rejected() -> VortexResult<()> {
-    tokio::task_local! { static QUERY: (); }
+async fn nested_tiered_origins_are_rejected() -> VortexResult<()> {
     let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let object = TieredObject {
-        access: TieredReadScope::new(
-            "caller".into(),
-            Arc::new(|| {
-                future::ready(
-                    QUERY
-                        .try_with(|()| ())
-                        .map_err(|_| vortex_err!("Caller scope missing")),
-                )
-                .boxed()
-            }),
-        )?,
+        access: TieredReadScope::new("fixture".into(), Arc::new(|| future::ready(Ok(())).boxed()))?,
         versioned_uri: "fixture?v=1".into(),
         integrity: "fixture".into(),
         size: BLOCK as u64,
@@ -315,9 +300,6 @@ async fn caller_scope_authorizes_cold_reads_and_nested_origins_are_rejected() ->
         Arc::new(|_, _| Ok(())),
     );
     assert!(nested.is_err_and(|error| error.to_string().contains("uncached range source")));
-    QUERY
-        .scope((), reader.read_at(0, 1, Alignment::none()))
-        .await?;
     drop(reader);
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding reader"))?
@@ -325,7 +307,6 @@ async fn caller_scope_authorizes_cold_reads_and_nested_origins_are_rejected() ->
         .await
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn storage_is_private_and_shared_directories_are_rejected() -> VortexResult<()> {
     let root = tempfile::tempdir()?;
@@ -344,6 +325,19 @@ async fn storage_is_private_and_shared_directories_are_rejected() -> VortexResul
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
     let reopen = TieredReadCache::open(&dir, options()?).await;
     assert!(reopen.is_err_and(|error| error.to_string().contains("private to its owner")));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let device = dir.join("blocks");
+    std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o640))?;
+    let reopen = TieredReadCache::open(&dir, options()?).await;
+    assert!(reopen.is_err_and(|error| error.to_string().contains("private regular file")));
+
+    std::fs::remove_file(&device)?;
+    let target = root.path().join("outside");
+    std::fs::write(&target, b"unrelated file")?;
+    symlink(&target, &device)?;
+    let reopen = TieredReadCache::open(&dir, options()?).await;
+    assert!(reopen.is_err_and(|error| error.to_string().contains("Cannot open Vortex cache file")));
+    assert_eq!(std::fs::read(target)?, b"unrelated file");
     Ok(())
 }
 

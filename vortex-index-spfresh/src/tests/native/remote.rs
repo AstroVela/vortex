@@ -16,6 +16,8 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 #[cfg(feature = "tiered-cache")]
 use futures::FutureExt;
+#[cfg(feature = "tiered-cache")]
+use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
@@ -72,6 +74,10 @@ use vortex_io::tiered_read_at::TieredReadOptions;
 use vortex_io::tiered_read_at::TieredReadScope;
 #[cfg(feature = "tiered-cache")]
 use vortex_layout::layouts::row_idx::row_idx;
+#[cfg(feature = "tiered-cache")]
+use vortex_layout::segments::MokaSegmentCache;
+#[cfg(feature = "tiered-cache")]
+use vortex_layout::segments::SegmentCache;
 #[cfg(feature = "tiered-cache")]
 use vortex_layout::segments::SegmentId;
 
@@ -242,18 +248,64 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
         })
     })?;
     let reader = cached_vortex_source(root.path(), &cache, access)?;
+    // Supply the trusted footer so the first scan must read cold data segments on its workers.
+    let footer = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(std::fs::read(
+            root.path().join("29.vortex"),
+        )?))?
+        .footer()
+        .clone();
+    let stale_file = session
+        .open_options()
+        .open_buffer(ByteBuffer::from(std::fs::read(
+            root.path().join("11.vortex"),
+        )?))?;
+    let segment_cache = Arc::new(MokaSegmentCache::new(1 << 20));
+    let segment_id = SegmentId::from(0u32);
+    let stale_segment = stale_file
+        .segment_source()
+        .request(segment_id)
+        .await?
+        .try_into_host()?
+        .await?;
+    segment_cache.put(segment_id, stale_segment).await?;
     let file = session
         .open_options()
+        .with_footer(footer)
+        .with_segment_cache(segment_cache)
         .with_layout_reader_cache()
         .open(Arc::clone(&reader))
         .await?;
-    let opened = open_cached(&session, Arc::clone(&reader), "file", None, &|opts| opts).await?;
-    assert_eq!(opened.row_count(), 128);
     assert!(matches!(file.data_source()?.row_count(), Precision::Absent));
+    let cold = file.scan()?.into_array_stream()?.read_all().await?;
+    let ids = (0..128u16).map(|id| 2 * id).collect::<Vec<_>>();
+    vortex_array::assert_arrays_eq!(
+        cold,
+        super::data(&ids)?,
+        &mut session.create_execution_ctx()
+    );
     assert_eq!(
-        file.scan()?.into_array_stream()?.read_all().await?.len(),
+        file.scan()?
+            .prepare()?
+            .execute_array_stream(None)?
+            .read_all()
+            .await?
+            .len(),
         128
     );
+    let opened = open_cached(&session, Arc::clone(&reader), "file", None, &|opts| opts).await?;
+    assert_eq!(opened.row_count(), 128);
+    let empty_plan = file
+        .data_source()?
+        .scan(ScanRequest {
+            row_range: Some(0..0),
+            ..ScanRequest::default()
+        })
+        .await?;
+    assert!(matches!(empty_plan.partition_count(), Precision::Absent));
+    let empty_build_tasks = file.scan()?.with_limit(0).build()?;
+    let empty_prepared_tasks = file.scan()?.prepare()?.execute(Some(0..0))?;
     // Allow stream startup and the split's first check, then revoke before projection delivery.
     grants.store(2, Ordering::Release);
     let mapped = Arc::new(AtomicBool::new(false));
@@ -296,6 +348,9 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
         .into_array_stream()?
         .read_all()
         .await;
+    let empty_partitions = empty_plan.partitions().try_collect::<Vec<_>>().await;
+    let empty_build = futures::future::try_join_all(empty_build_tasks).await;
+    let empty_prepared = futures::future::try_join_all(empty_prepared_tasks).await;
     assert_eq!(
         [
             reopened.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
@@ -304,8 +359,11 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
             row_indices.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
             rows_only.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
             empty.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            empty_partitions.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            empty_build.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            empty_prepared.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
         ],
-        [true; 6]
+        [true; 9]
     );
     drop(file);
     drop(opened);

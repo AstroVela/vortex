@@ -25,6 +25,21 @@ use crate::scan::filter::FilterExpr;
 
 pub type TaskFuture<A> = BoxFuture<'static, VortexResult<A>>;
 
+pub(crate) fn empty_scan_tasks<A: 'static>(
+    authorize: Option<Arc<ReadAuthorization>>,
+) -> Vec<TaskFuture<Option<A>>> {
+    authorize
+        .map(|authorize| {
+            async move {
+                authorize().await?;
+                Ok(None)
+            }
+            .boxed()
+        })
+        .into_iter()
+        .collect()
+}
+
 pub(crate) fn guard_delivery<A: Send + 'static>(
     stream: impl Stream<Item = VortexResult<A>> + Send + 'static,
     authorize: Option<Arc<ReadAuthorization>>,

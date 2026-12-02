@@ -41,6 +41,7 @@ use vortex_session::VortexSession;
 
 use crate::LayoutReaderRef;
 use crate::scan::scan_builder::ScanBuilder;
+use crate::scan::tasks::guard_delivery;
 
 /// An implementation of a [`DataSource`] that reads data from a [`LayoutReaderRef`].
 pub struct LayoutReaderDataSource {
@@ -221,6 +222,9 @@ impl DataSourceScan for LayoutReaderScan {
     }
 
     fn partition_count(&self) -> Precision<usize> {
+        if self.reader.read_authorization().is_some() {
+            return Precision::Absent;
+        }
         let (lower, upper) = self.size_hint();
         match upper {
             Some(u) if u == lower => Precision::exact(lower),
@@ -230,7 +234,8 @@ impl DataSourceScan for LayoutReaderScan {
     }
 
     fn partitions(self: Box<Self>) -> PartitionStream {
-        (*self).boxed()
+        let authorize = self.reader.read_authorization();
+        guard_delivery(*self, authorize)
     }
 }
 

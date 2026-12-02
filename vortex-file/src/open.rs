@@ -136,6 +136,8 @@ impl VortexOpenOptions {
     ///
     /// The cache is checked before the underlying file segment source. Segments covered by the
     /// initial footer read are also inserted into an internal first-read cache.
+    /// Authorized readers use only the per-open initial segments and their verified byte cache.
+    /// An external cache keyed by segment ID cannot distinguish objects or scopes.
     pub fn with_segment_cache(mut self, segment_cache: Arc<dyn SegmentCache>) -> Self {
         self.segment_cache = Some(segment_cache);
         self
@@ -193,6 +195,7 @@ impl VortexOpenOptions {
     ///
     /// If this is provided, then the Vortex file can be opened without performing any I/O.
     /// Once open, the [`Footer`] can be accessed via [`crate::VortexFile::footer`].
+    /// The caller must supply the footer for the exact object version being opened.
     pub fn with_footer(mut self, footer: Footer) -> Self {
         self.dtype = Some(footer.layout().dtype().clone());
         self.footer = Some(footer);
@@ -316,7 +319,9 @@ impl VortexOpenOptions {
         }
         let segment_cache = self
             .segment_cache
-            .clone()
+            .as_ref()
+            .filter(|_| read_guard.is_none())
+            .cloned()
             .unwrap_or_else(|| Arc::new(NoOpSegmentCache));
 
         let metrics_registry = self

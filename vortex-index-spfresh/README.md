@@ -206,7 +206,8 @@ ten artifacts and uses the checksum-verified posting descriptor.
 
 Enable the `tiered-cache` feature and configure `SpFreshProvider::with_posting_cache`
 to share a node cache across versioned posting reads. Pass a `TieredReadScope`
-with the read view's authorization and sharing domain. Use the same
+with the read view's authorization and sharing domain. The authorization callback
+captures the view so scan and I/O workers can check it. Use the same
 `TieredReadCache` with Vortex's file opener for other verified object ranges.
 Give the node a private, exclusive cache directory and explicit RAM, disk and
 in-flight budgets. A dispatched origin read keeps its permits until the source

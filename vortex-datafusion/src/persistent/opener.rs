@@ -44,6 +44,7 @@ use vortex::error::VortexError;
 use vortex::error::VortexExpect;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::InstrumentedReadAt;
+use vortex::io::VortexReadAt;
 use vortex::layout::LayoutReader;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::metrics::Label;
@@ -129,10 +130,11 @@ impl FileOpener for VortexOpener {
 
         let reader =
             InstrumentedReadAt::new_with_labels(reader, metrics_registry.as_ref(), labels.clone());
+        let scoped = reader.read_authorization().is_some();
 
         let mut file_pruning_predicate = self.file_pruning_predicate.clone();
         let expr_adapter_factory = Arc::clone(&self.expr_adapter_factory);
-        let file_metadata_cache = self.file_metadata_cache.clone();
+        let file_metadata_cache = self.file_metadata_cache.clone().filter(|_| !scoped);
 
         let unified_file_schema = Arc::clone(self.table_schema.file_schema());
         let limit = self.limit;
@@ -190,7 +192,7 @@ impl FileOpener for VortexOpener {
             let pruning_file = synthetic_statistics.as_ref().unwrap_or(&file);
 
             let mut file_pruner = file_pruning_predicate
-                .filter(|_| file.has_statistics() || predicate_uses_partition_columns)
+                .filter(|_| !scoped && (file.has_statistics() || predicate_uses_partition_columns))
                 .and_then(|predicate| {
                     FilePruner::try_new(
                         Arc::clone(&predicate),
@@ -251,7 +253,7 @@ impl FileOpener for VortexOpener {
 
             // Check if there are rows in this file. If not, we can save
             // ourselves some work and return an empty stream.
-            if vxf.row_count() == 0 {
+            if !scoped && vxf.row_count() == 0 {
                 return Ok(stream::empty().boxed());
             }
 
@@ -327,31 +329,29 @@ impl FileOpener for VortexOpener {
                 .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
             let projector = leftover_projection.make_projector(&stream_schema)?;
 
-            // We share our layout readers with others partitions in the scan, so we can only need to read each layout in each file once.
-            let layout_reader = match layout_readers.entry(file.object_meta.location.clone()) {
-                Entry::Occupied(mut occupied_entry) => {
-                    if let Some(reader) = occupied_entry.get().upgrade() {
-                        tracing::trace!("reusing layout reader for {}", occupied_entry.key());
-                        reader
-                    } else {
-                        tracing::trace!("creating layout reader for {}", occupied_entry.key());
-                        let reader = vxf.layout_reader().map_err(|e| {
-                            DataFusionError::Execution(format!(
-                                "Failed to create layout reader: {e}"
-                            ))
-                        })?;
-                        occupied_entry.insert(Arc::downgrade(&reader));
+            let create_layout = || {
+                vxf.layout_reader()
+                    .map_err(|e| exec_datafusion_err!("Failed to create layout reader: {e}"))
+            };
+            // A scoped layout owns the current read authorization. Path-keyed caches may
+            // contain an unrelated version or a layout tied to a previous authorization.
+            let layout_reader = if scoped {
+                create_layout()?
+            } else {
+                match layout_readers.entry(file.object_meta.location.clone()) {
+                    Entry::Occupied(mut entry) => match entry.get().upgrade() {
+                        Some(reader) => reader,
+                        None => {
+                            let reader = create_layout()?;
+                            entry.insert(Arc::downgrade(&reader));
+                            reader
+                        }
+                    },
+                    Entry::Vacant(entry) => {
+                        let reader = create_layout()?;
+                        entry.insert(Arc::downgrade(&reader));
                         reader
                     }
-                }
-                Entry::Vacant(vacant_entry) => {
-                    tracing::trace!("creating layout reader for {}", vacant_entry.key());
-                    let reader = vxf.layout_reader().map_err(|e| {
-                        DataFusionError::Execution(format!("Failed to create layout reader: {e}"))
-                    })?;
-                    vacant_entry.insert(Arc::downgrade(&reader));
-
-                    reader
                 }
             };
 
@@ -413,7 +413,9 @@ impl FileOpener for VortexOpener {
                 .with_projection(scan_projection)
                 .with_some_filter(filter);
 
-            if let Some(file_range) = file.range {
+            if vxf.row_count() != 0
+                && let Some(file_range) = file.range
+            {
                 let byte_range = Range {
                     start: u64::try_from(file_range.start)
                         .map_err(|_| exec_datafusion_err!("Vortex file range start is negative"))?,
@@ -423,17 +425,20 @@ impl FileOpener for VortexOpener {
                 if byte_range.start != 0 || byte_range.end != file.object_meta.size {
                     // Full-file scans already cover every natural split. Only translate the
                     // byte range back into row boundaries when DataFusion has trimmed the file.
-                    let natural_splits = natural_splits_for_file(
-                        natural_splits.as_ref(),
-                        &file.object_meta.location,
-                        &scan_builder,
-                        file.object_meta.size,
-                    )?;
-
-                    let Some(row_range) =
-                        split_aligned_row_range(byte_range, natural_splits.as_ref())
-                    else {
-                        return Ok(stream::empty().boxed());
+                    let natural_splits = if scoped {
+                        compute_natural_splits(&scan_builder, file.object_meta.size)?
+                    } else {
+                        natural_splits_for_file(
+                            natural_splits.as_ref(),
+                            &file.object_meta.location,
+                            &scan_builder,
+                            file.object_meta.size,
+                        )?
+                    };
+                    let row_range = match split_aligned_row_range(byte_range, &natural_splits) {
+                        Some(rows) => rows,
+                        None if scoped => 0..0,
+                        None => return Ok(stream::empty().boxed()),
                     };
 
                     scan_builder = scan_builder
@@ -641,6 +646,8 @@ mod tests {
     use std::fmt;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use arrow_schema::Field;
     use arrow_schema::Fields;
@@ -668,6 +675,7 @@ mod tests {
     use datafusion_physical_expr::expressions as df_expr;
     use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
     use datafusion_physical_expr::projection::ProjectionExpr;
+    use futures::future::BoxFuture;
     use insta::assert_snapshot;
     use itertools::Itertools;
     use object_store::ObjectStore;
@@ -675,8 +683,13 @@ mod tests {
     use rstest::rstest;
     use vortex::VortexSessionDefault;
     use vortex::array::ArrayRef;
+    use vortex::array::buffer::BufferHandle;
+    use vortex::buffer::Alignment;
     use vortex::buffer::Buffer;
+    use vortex::error::VortexResult;
+    use vortex::error::vortex_ensure;
     use vortex::file::WriteOptionsSessionExt;
+    use vortex::io::ReadAuthorization;
     use vortex::io::VortexWrite;
     use vortex::io::object_store::ObjectStoreWrite;
     use vortex::metrics::DefaultMetricsRegistry;
@@ -1150,6 +1163,110 @@ mod tests {
         let data = stream.try_collect::<Vec<_>>().await?;
         assert_eq!(data.iter().map(|rb| rb.num_rows()).sum::<usize>(), 3);
 
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct ScopedReaderFactory {
+        inner: DefaultVortexReaderFactory,
+        allowed: Arc<AtomicBool>,
+    }
+
+    impl VortexReaderFactory for ScopedReaderFactory {
+        fn create_reader(
+            &self,
+            file: &PartitionedFile,
+            session: &VortexSession,
+        ) -> DFResult<Arc<dyn VortexReadAt>> {
+            let allowed = Arc::clone(&self.allowed);
+            Ok(Arc::new(ScopedReader {
+                inner: self.inner.create_reader(file, session)?,
+                authorize: Arc::new(move || {
+                    let allowed = allowed.load(Ordering::Acquire);
+                    async move {
+                        vortex_ensure!(allowed, "DataFusion read view revoked");
+                        Ok(())
+                    }
+                    .boxed()
+                }),
+            }))
+        }
+    }
+
+    struct ScopedReader {
+        inner: Arc<dyn VortexReadAt>,
+        authorize: Arc<ReadAuthorization>,
+    }
+
+    impl VortexReadAt for ScopedReader {
+        fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+            Some(Arc::clone(&self.authorize))
+        }
+
+        fn concurrency(&self) -> usize {
+            self.inner.concurrency()
+        }
+
+        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+            let authorize = Arc::clone(&self.authorize);
+            let inner = Arc::clone(&self.inner);
+            async move {
+                authorize().await?;
+                let size = inner.size().await?;
+                authorize().await?;
+                Ok(size)
+            }
+            .boxed()
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: usize,
+            alignment: Alignment,
+        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+            let authorize = Arc::clone(&self.authorize);
+            let inner = Arc::clone(&self.inner);
+            async move {
+                authorize().await?;
+                let buffer = inner.read_at(offset, length, alignment).await?;
+                authorize().await?;
+                Ok(buffer)
+            }
+            .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scoped_reader_uses_current_layout_and_authorizes_empty_delivery()
+    -> anyhow::Result<()> {
+        let path = "same/file.vortex";
+        let original: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let replacement: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let first = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))?;
+        let current = record_batch!(("a", Int32, vec![Some(4), Some(5), Some(6)]))?;
+        let original_size = write_arrow_to_vortex(Arc::clone(&original), path, first).await?;
+        let size = write_arrow_to_vortex(Arc::clone(&replacement), path, current.clone()).await?;
+        let table_schema = TableSchema::from_file_schema(current.schema());
+        let mut opener = make_opener(original, table_schema, None);
+        opener.file_metadata_cache = Some(Arc::new(DefaultFilesMetadataCache::new(64 * 1024)));
+
+        let _original_stream = opener
+            .open(PartitionedFile::new(path, original_size))?
+            .await?;
+        let allowed = Arc::new(AtomicBool::new(true));
+        opener.vortex_reader_factory = Arc::new(ScopedReaderFactory {
+            inner: DefaultVortexReaderFactory::new(replacement),
+            allowed: Arc::clone(&allowed),
+        });
+        let stream = opener.open(PartitionedFile::new(path, size))?.await?;
+        assert_eq!(stream.try_collect::<Vec<_>>().await?, vec![current]);
+
+        let empty_file = PartitionedFile::new_with_range(path.to_owned(), size, 1, 1);
+        let empty = opener.open(empty_file)?.await?;
+        allowed.store(false, Ordering::Release);
+        let result = empty.try_collect::<Vec<_>>().await;
+        assert!(result.is_err_and(|e| e.to_string().contains("DataFusion read view revoked")));
         Ok(())
     }
 

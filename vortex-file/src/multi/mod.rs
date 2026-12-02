@@ -248,6 +248,7 @@ async fn open_file(
 ///
 /// Caching the footer is independent of [`VortexOpenOptions::include_metadata`]: the footer holds
 /// only metadata *locators*, and each open resolves the segments it was asked for.
+/// Authorized readers bypass this session cache and resolve the footer within their own scope.
 pub async fn open_cached(
     session: &VortexSession,
     source: Arc<dyn VortexReadAt>,
@@ -255,22 +256,21 @@ pub async fn open_cached(
     file_size: Option<u64>,
     open_options_fn: &(dyn Fn(VortexOpenOptions) -> VortexOpenOptions + Send + Sync),
 ) -> VortexResult<VortexFile> {
+    let mut options = open_options_fn(session.open_options());
+    if let Some(size) = file_size {
+        options = options.with_file_size(size);
+    }
+    if source.read_authorization().is_some() {
+        return options.open(source).await;
+    }
+
     let cache_key = source
         .uri()
         .map_or_else(|| fallback_key.to_owned(), |uri| uri.to_string());
 
-    // Build open options. The cache guard from multi_file() must not live across an await,
-    // so we scope the cache lookup in a block.
-    let options = {
-        let mut options = open_options_fn(session.open_options());
-        if let Some(size) = file_size {
-            options = options.with_file_size(size);
-        }
-        if let Some(footer) = session.multi_file().get_footer(&cache_key) {
-            options = options.with_footer(footer);
-        }
-        options
-    };
+    if let Some(footer) = session.multi_file().get_footer(&cache_key) {
+        options = options.with_footer(footer);
+    }
 
     let vortex_file = options.open(source).await?;
 

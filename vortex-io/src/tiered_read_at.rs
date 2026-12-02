@@ -4,13 +4,12 @@
 //! Node-owned byte range caching for authenticated immutable object versions.
 
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -108,6 +107,9 @@ impl std::fmt::Debug for TieredReadScope {
 
 impl TieredReadScope {
     /// Bind a live read authorization to a nonempty cache sharing domain.
+    ///
+    /// The callback must capture the view's authorization so background
+    /// workers can check it, as described by [`ReadAuthorization`].
     pub fn new(domain: Arc<str>, authorize: Arc<ReadAuthorization>) -> VortexResult<Self> {
         vortex_ensure!(!domain.is_empty(), "Tiered reads require an access domain");
         let authorize = Arc::new(move || {
@@ -189,25 +191,19 @@ impl TieredReadCache {
         {
             let entry = tokio::fs::symlink_metadata(&directory).await?;
             vortex_ensure!(
-                entry.is_dir() && entry.permissions().mode() & 0o077 == 0,
-                "Vortex cache directory must be private to its owner"
+                entry.is_dir()
+                    && entry.permissions().mode() & 0o077 == 0
+                    && entry.uid() == rustix::process::geteuid().as_raw(),
+                "Vortex cache directory must be private to its owner and owned by this process"
             );
         }
-        let mut file_options = OpenOptions::new();
-        file_options
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false);
-        #[cfg(unix)]
-        file_options.mode(0o600);
-        let lock = file_options.open(directory.join("owner.lock"))?;
+        let lock = open_private_cache_file(&directory.join("owner.lock"))?;
         lock.try_lock()
             .map_err(|e| vortex_err!("Cannot lock Vortex cache directory: {e}"))?;
         // All storage partitions share this file. Reopening with a smaller capacity also
         // truncates old regions beyond the requested device size.
         let device_path = directory.join("blocks");
-        drop(file_options.open(&device_path)?);
+        drop(open_private_cache_file(&device_path)?);
         let device = FileDeviceBuilder::new(device_path)
             .with_capacity(options.disk_bytes)
             .build()
@@ -324,6 +320,38 @@ impl TieredReadCache {
             verify,
         })
     }
+}
+
+fn open_private_cache_file(path: &Path) -> VortexResult<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::Mode;
+        use rustix::fs::OFlags;
+        use rustix::fs::open;
+
+        let fd = open(
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| vortex_err!("Cannot open Vortex cache file {}: {e}", path.display()))?;
+        let file = File::from(fd);
+        let entry = file.metadata()?;
+        vortex_ensure!(
+            entry.is_file()
+                && entry.permissions().mode() & 0o077 == 0
+                && entry.nlink() == 1
+                && entry.uid() == rustix::process::geteuid().as_raw(),
+            "Vortex cache file {} must be a private regular file owned by this process",
+            path.display(),
+        );
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    Err(vortex_err!(
+        "Private tiered cache storage requires a Unix filesystem: {}",
+        path.display()
+    ))
 }
 
 impl Drop for TieredReadCache {
@@ -463,29 +491,19 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
-        (self.authorize)().await?;
         let reader = self.clone();
-        // Construct eager source reads on the caller before handing the future to the cache.
-        let read = if self
-            .source
-            .max_read_size()
-            .is_some_and(|cap| length > cap.get())
-        {
-            let source = Arc::clone(&self.source);
-            async move { read_at_bounded(source.as_ref(), offset, length, Alignment::none()).await }
-                .boxed()
-        } else {
-            self.source.read_at(offset, length, Alignment::none())
-        };
         // A source can have I/O that outlives a dropped future (such as a blocking file
         // read). Once dispatched, keep the permits and the pinned reader until it settles.
         let buffer = self
             .cache
             .runtime
             .spawn(async move {
-                let _reader = reader;
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
-                read.await?.try_into_host()?.await
+                (reader.authorize)().await?;
+                read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
+                    .await?
+                    .try_into_host()?
+                    .await
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
@@ -681,8 +699,35 @@ impl TieredReadAt {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 #[path = "tiered_read_at_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(not(unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn private_storage_is_required() -> VortexResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("cache");
+        let options = TieredReadOptions {
+            memory_bytes: 64 * 1024,
+            disk_bytes: 4 * DISK_REGION_BYTES,
+            block_bytes: 4096,
+            in_flight_bytes: 4096,
+            max_range_bytes: 4096,
+            concurrency: NonZeroUsize::MIN,
+        };
+        let opened = TieredReadCache::open(&directory, options).await;
+        assert!(
+            opened.is_err_and(|error| error.to_string().contains("requires a Unix filesystem"))
+        );
+        assert!(!directory.exists());
+        Ok(())
+    }
+}
 
 impl VortexReadAt for TieredReadAt {
     fn uri(&self) -> Option<&Arc<str>> {

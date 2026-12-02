@@ -124,6 +124,10 @@ pub trait VortexReadAt: Send + Sync + 'static {
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         async move {
             check_concurrency(max_concurrency)?;
+            let authorize = self.read_authorization();
+            if let Some(authorize) = &authorize {
+                authorize().await?;
+            }
             let mut buffers = vec![BufferHandle::new_host(ByteBuffer::empty()); ranges.len()];
             let mut reads = stream::iter(ranges.into_iter().enumerate())
                 .map(|(index, (offset, len))| async move {
@@ -132,6 +136,9 @@ pub trait VortexReadAt: Send + Sync + 'static {
                 .buffer_unordered(self.concurrency().max(1).min(max_concurrency));
             while let Some((index, result)) = reads.next().await {
                 buffers[index] = result?;
+            }
+            if let Some(authorize) = &authorize {
+                authorize().await?;
             }
             Ok(buffers)
         }
@@ -157,6 +164,10 @@ pub trait VortexReadAt: Send + Sync + 'static {
 }
 
 /// Checks whether a read view still permits access to its immutable object.
+///
+/// Capture the view's authorization in the callback so it is portable across
+/// task and thread boundaries. The callback, its future, and the guarded
+/// reader's methods can run on any executor worker.
 pub type ReadAuthorization = dyn Fn() -> BoxFuture<'static, VortexResult<()>> + Send + Sync;
 
 /// Require both authorizations when attaching one reader to another.
@@ -203,6 +214,9 @@ pub async fn read_at_bounded(
         vortex_ensure!(buffer.len() == part.len(), "Short bounded range read");
         part.copy_from_slice(buffer.as_slice());
         position += part.len() as u64;
+    }
+    if let Some(authorize) = reader.read_authorization() {
+        authorize().await?;
     }
     Ok(BufferHandle::new_host(output.freeze()))
 }
