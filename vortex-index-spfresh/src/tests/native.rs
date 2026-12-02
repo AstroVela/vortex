@@ -79,7 +79,7 @@ use crate::SpFreshLimits;
 use crate::SpFreshProvider;
 use crate::bundle::DESCRIPTOR;
 use crate::bundle::ROWS;
-use crate::ffi::Native;
+use crate::ffi::RawIndex;
 use crate::import_bundle;
 
 mod builder;
@@ -344,7 +344,7 @@ fn native_parity_batch_flat_recall_and_multifile_take(materialized: bool) -> Vor
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let (store, metadata, control) = prepare(root, &session).await?;
-        let raw = Native::open(&root.join("native"), BUNDLE)?;
+        let raw = RawIndex::open(&root.join("native"), BUNDLE)?;
         let queries = [7u16, 80, 129, 242].map(|id| Buffer::from(vector(id)));
         let flat_queries = queries
             .iter()

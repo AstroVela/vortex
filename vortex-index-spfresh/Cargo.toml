@@ -15,7 +15,7 @@ publish = false
 
 [features]
 default = []
-native = ["dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
+native = ["dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:tokio", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
 
 [dependencies]
 rand.workspace = true
@@ -26,12 +26,13 @@ futures = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
 tracing = { workspace = true, optional = true }
 vortex-array = { workspace = true, optional = true }
 vortex-buffer.workspace = true
 vortex-error.workspace = true
 vortex-index.workspace = true
-vortex-io = { workspace = true, optional = true }
+vortex-io = { workspace = true, features = ["tokio"], optional = true }
 vortex-session = { workspace = true, optional = true }
 
 [build-dependencies]

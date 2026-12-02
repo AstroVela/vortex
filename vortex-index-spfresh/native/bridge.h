@@ -103,7 +103,8 @@ struct SpFreshWorkspaceStats {
     const void *postings = nullptr;
     const void *heads = nullptr;
     uint32_t internal_results = 0;
-    uint32_t check_capacity = 0;
+    uint32_t routing_max_check = 0;
+    uint32_t scoring_table_allocations = 0;
     uint32_t head_check_capacity = 0;
     uint32_t posting_buffer_bytes = 0;
     uint32_t checked_leaves = 0;

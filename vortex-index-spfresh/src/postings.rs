@@ -28,9 +28,6 @@ pub(crate) async fn read_postings(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    if reader.size().await? != object_size {
-        vortex_bail!("SPFresh posting file changed size after open");
-    }
     let mut ordered = Vec::with_capacity(ranges.len());
     for (ordinal, range) in ranges.iter().enumerate() {
         let end = range
@@ -62,8 +59,9 @@ pub(crate) async fn read_postings(
         .iter()
         .map(|(range, _)| Ok((range.start, usize::try_from(range.end - range.start)?)))
         .collect::<VortexResult<Vec<_>>>()?;
+    let alignment = Alignment::of::<f32>();
     let results = reader
-        .read_many(physical, Alignment::of::<f32>(), 32)
+        .read_many_at_size(physical, alignment, 32, object_size)
         .await?;
     if results.len() != groups.len() {
         vortex_bail!("Wrong number of SPFresh posting buffers");
@@ -78,7 +76,7 @@ pub(crate) async fn read_postings(
         for (ordinal, range) in &ordered[members] {
             let begin = usize::try_from(range.start - start)?;
             let end = usize::try_from(range.end - start)?;
-            buffers[*ordinal] = bytes.slice(begin..end);
+            buffers[*ordinal] = bytes.slice_with_alignment(begin..end, alignment);
         }
     }
     Ok(buffers)
@@ -118,8 +116,11 @@ mod tests {
             alignment: Alignment,
         ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
             self.reads.lock().push((offset, length));
-            self.bytes
-                .read_at(offset, length - usize::from(self.short), alignment)
+            self.bytes.read_at(
+                offset,
+                length - usize::from(self.short),
+                alignment.max(Alignment::new(64)),
+            )
         }
     }
 
@@ -159,6 +160,9 @@ mod tests {
         source.reads.get_mut().clear();
         for bad in [span(60, 8), span(u64::MAX, 1)] {
             assert!(block_on(read_postings(&source, 64, &[ranges[0], bad])).is_err());
+        }
+        for wrong_size in [63, 65] {
+            assert!(block_on(read_postings(&source, wrong_size, &ranges)).is_err());
         }
         assert!(source.reads.get_mut().is_empty());
         source.short = true;

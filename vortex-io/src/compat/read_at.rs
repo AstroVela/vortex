@@ -29,7 +29,7 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        Compat::new(self.inner().size()).boxed()
+        Compat::new_in_runtime(|| self.inner().size()).boxed()
     }
 
     fn read_at(
@@ -38,7 +38,7 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        Compat::new(self.inner().read_at(offset, length, alignment)).boxed()
+        Compat::new_in_runtime(|| self.inner().read_at(offset, length, alignment)).boxed()
     }
 
     fn read_many(
@@ -47,6 +47,21 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
         alignment: Alignment,
         max_concurrency: usize,
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
-        Compat::new(self.inner().read_many(ranges, alignment, max_concurrency)).boxed()
+        Compat::new_in_runtime(|| self.inner().read_many(ranges, alignment, max_concurrency))
+            .boxed()
+    }
+
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        Compat::new_in_runtime(|| {
+            self.inner()
+                .read_many_at_size(ranges, alignment, max_concurrency, expected_size)
+        })
+        .boxed()
     }
 }

@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::StreamExt;
-use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use futures::stream;
 use vortex_array::buffer::BufferHandle;
@@ -102,17 +101,51 @@ pub trait VortexReadAt: Send + Sync + 'static {
         max_concurrency: usize,
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         async move {
-            if max_concurrency == 0 {
-                vortex_bail!("Range read concurrency must be positive");
+            check_concurrency(max_concurrency)?;
+            let mut buffers = vec![BufferHandle::new_host(ByteBuffer::empty()); ranges.len()];
+            let mut reads = stream::iter(ranges.into_iter().enumerate())
+                .map(|(index, (offset, len))| async move {
+                    (index, self.read_at(offset, len, alignment).await)
+                })
+                .buffer_unordered(self.concurrency().max(1).min(max_concurrency));
+            while let Some((index, result)) = reads.next().await {
+                buffers[index] = result?;
             }
-            stream::iter(ranges)
-                .map(|(offset, len)| self.read_at(offset, len, alignment))
-                .buffered(self.concurrency().max(1).min(max_concurrency))
-                .try_collect()
-                .await
+            Ok(buffers)
         }
         .boxed()
     }
+
+    /// Read a batch and verify that the source has `expected_size` bytes.
+    /// Sources may check the length alongside the reads. An empty batch still verifies the length.
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        async move {
+            check_concurrency(max_concurrency)?;
+            verify_size(expected_size, self.size().await?)?;
+            self.read_many(ranges, alignment, max_concurrency).await
+        }
+        .boxed()
+    }
+}
+
+pub(crate) fn check_concurrency(max_concurrency: usize) -> VortexResult<()> {
+    if max_concurrency == 0 {
+        vortex_bail!("Range read concurrency must be positive");
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_size(expected: u64, actual: u64) -> VortexResult<()> {
+    if actual != expected {
+        vortex_bail!("Source size changed: expected {expected} bytes, found {actual}");
+    }
+    Ok(())
 }
 
 impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
@@ -148,6 +181,17 @@ impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
         max_concurrency: usize,
     ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
         self.as_ref().read_many(ranges, alignment, max_concurrency)
+    }
+
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        self.as_ref()
+            .read_many_at_size(ranges, alignment, max_concurrency, expected_size)
     }
 }
 
@@ -189,6 +233,11 @@ impl VortexReadAt for ByteBuffer {
 }
 
 /// A wrapper that instruments a [`VortexReadAt`] with metrics.
+///
+/// Single reads record their requested length on completion. Each polled batch records one
+/// duration and each buffer it returns contributes a size sample and its length to the byte
+/// counter. Failed and cancelled batches expose no partial results and record only elapsed time.
+/// These are logical reads. Several ranges can share one physical read.
 #[derive(Clone)]
 pub struct InstrumentedReadAt<T: VortexReadAt + Clone> {
     read: T,
@@ -236,6 +285,22 @@ impl<T: VortexReadAt + Clone> InstrumentedReadAt<T> {
 }
 
 impl InnerMetrics {
+    async fn measure_batch(
+        &self,
+        batch: BoxFuture<'_, VortexResult<Vec<BufferHandle>>>,
+    ) -> VortexResult<Vec<BufferHandle>> {
+        let buffers = {
+            let _timer = self.durations.time();
+            batch.await?
+        };
+        for buffer in &buffers {
+            let length = buffer.len();
+            self.sizes.update(length as f64);
+            self.total_size.add(length as u64);
+        }
+        Ok(buffers)
+    }
+
     fn log_sizes(&self) {
         tracing::debug!("Reads: {}", self.sizes.count());
         if !self.sizes.is_empty() {
@@ -285,6 +350,7 @@ impl Drop for InnerMetrics {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.read.uri()
@@ -322,14 +388,41 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
         }
         .boxed()
     }
+
+    fn read_many(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        let batch = self.read.read_many(ranges, alignment, max_concurrency);
+        self.metrics.measure_batch(batch).boxed()
+    }
+
+    fn read_many_at_size(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+        expected_size: u64,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        let batch = self
+            .read
+            .read_many_at_size(ranges, alignment, max_concurrency, expected_size);
+        self.metrics.measure_batch(batch).boxed()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use futures::channel::oneshot;
+    use parking_lot::Mutex;
     use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
+    use vortex_error::vortex_err;
+    use vortex_metrics::DefaultMetricsRegistry;
 
     use super::*;
 
@@ -379,5 +472,94 @@ mod tests {
 
         let size = data.size().await.unwrap();
         assert_eq!(size, 5);
+    }
+
+    struct BatchReader {
+        data: ByteBuffer,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl VortexReadAt for BatchReader {
+        fn concurrency(&self) -> usize {
+            2
+        }
+
+        fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+            async { vortex_bail!("expected the reader's checked batch") }.boxed()
+        }
+
+        fn read_at(
+            &self,
+            _offset: u64,
+            _length: usize,
+            _alignment: Alignment,
+        ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+            async { vortex_bail!("instrumentation split a batch into individual reads") }.boxed()
+        }
+
+        fn read_many(
+            &self,
+            ranges: Vec<(u64, usize)>,
+            alignment: Alignment,
+            max_concurrency: usize,
+        ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+            self.data.read_many(ranges, alignment, max_concurrency)
+        }
+
+        fn read_many_at_size(
+            &self,
+            ranges: Vec<(u64, usize)>,
+            alignment: Alignment,
+            max_concurrency: usize,
+            expected_size: u64,
+        ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+            let gate = self.gate.lock().take();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.map_err(|e| vortex_err!("{e}"))?;
+                }
+                self.data
+                    .read_many_at_size(ranges, alignment, max_concurrency, expected_size)
+                    .await
+            }
+            .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn instrumented_reader_forwards_batches_and_measures_results() -> VortexResult<()> {
+        let source = Arc::new(BatchReader {
+            data: ByteBuffer::from(vec![0, 1, 2, 3, 4]),
+            gate: Mutex::default(),
+        });
+        let reader =
+            InstrumentedReadAt::new(Arc::clone(&source), &DefaultMetricsRegistry::default());
+        let ranges = vec![(3, 2), (1, 1)];
+        let alignment = Alignment::new(8);
+        for batch in [
+            reader.read_many(ranges.clone(), alignment, 2),
+            reader.read_many_at_size(ranges.clone(), alignment, 2, 5),
+        ] {
+            let buffers = batch.await?;
+            assert_eq!(buffers.len(), 2);
+            assert!(buffers.iter().all(|buffer| buffer.is_aligned_to(alignment)));
+            assert_eq!(buffers[0].to_host().await.as_slice(), [3, 4]);
+            assert_eq!(buffers[1].to_host().await.as_slice(), [1]);
+        }
+        let error = reader
+            .read_many_at_size(ranges.clone(), alignment, 2, 6)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("expected 6 bytes, found 5"));
+        let (release, gate) = oneshot::channel();
+        *source.gate.lock() = Some(gate);
+        let mut pending = reader.read_many_at_size(ranges, alignment, 2, 5);
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert!(release.send(()).is_err());
+        assert_eq!(reader.metrics.durations.count(), 4);
+        assert_eq!(reader.metrics.sizes.count(), 4);
+        assert_eq!(reader.metrics.total_size.value(), 6);
+        Ok(())
     }
 }

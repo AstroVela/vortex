@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -65,9 +66,11 @@ struct Handle {
     uint32_t posting_pages;
     std::shared_ptr<SPTAG::SPANN::ExtraWorkSpace> spann_workspace;
     std::shared_ptr<SPTAG::COMMON::WorkSpace> bkt_workspace;
+    std::optional<SPTAG::SPANN::PostingVisitedRows> scoring_rows;
     uint32_t workspace_max_check = 0;
     uint32_t workspace_internal_results = 0;
 #ifdef VORTEX_SPFRESH_TESTING
+    uint32_t scoring_table_allocations = 0;
     uint64_t posting_member_bytes = 0;
     uint64_t posting_owner_bytes = 0;
     SPTAG::SPANN::SearchStats search_stats;
@@ -139,15 +142,6 @@ int boundary(char *error, F &&function) noexcept {
     });
 }
 
-SPTAG::SPANN::ExtraWorkSpace &routing_workspace(Handle &handle, uint32_t max_check, uint32_t probes) {
-    auto &workspace = SPTAG::SPANN::Index<float>::m_workspace;
-    if (!workspace) {
-        workspace = std::make_shared<SPTAG::SPANN::ExtraWorkSpace>();
-        workspace->Initialize(max_check, handle.index.GetOptions()->m_hashExp, probes, 0, false);
-    }
-    return *workspace;
-}
-
 struct QueryPlan {
     Handle &handle;
     std::vector<float> query;
@@ -156,16 +150,14 @@ struct QueryPlan {
     std::vector<SpFreshPostingRange> ranges;
     std::vector<SPTAG::SizeType> admitted_heads;
     uint32_t k;
-    uint32_t max_check;
-    uint32_t probes;
     bool scored = false;
 #ifdef VORTEX_SPFRESH_TESTING
     SPTAG::SPANN::SearchStats stats;
 #endif
 
-    QueryPlan(Handle &owner, const float *vector, uint32_t top_k, uint32_t check_limit, uint32_t probe_limit)
+    QueryPlan(Handle &owner, const float *vector, uint32_t top_k, uint32_t probe_limit)
         : handle(owner), query(vector, vector + owner.dimension), heap(query.data(), probe_limit),
-          k(top_k), max_check(check_limit), probes(probe_limit) {}
+          k(top_k) {}
     QueryPlan(const QueryPlan &) = delete;
     QueryPlan &operator=(const QueryPlan &) = delete;
 };
@@ -350,7 +342,7 @@ extern "C" int vortex_spfresh_prepare(void *opaque, const float *query, uint32_t
                 throw std::runtime_error("Non-finite query component");
             }
         }
-        auto plan = std::make_unique<QueryPlan>(handle, query, k, max_check, probes);
+        auto plan = std::make_unique<QueryPlan>(handle, query, k, probes);
         if (allowed) {
             plan->allowed.assign(allowed, allowed + allowed_bytes);
         }
@@ -380,7 +372,8 @@ extern "C" int vortex_spfresh_prepare(void *opaque, const float *query, uint32_t
 #else
         constexpr auto stats = nullptr;
 #endif
-        routing_workspace(handle, max_check, probes);
+        auto &routing = SPTAG::SPANN::Index<float>::m_workspace;
+        if (!routing) routing = std::make_shared<SPTAG::SPANN::ExtraWorkSpace>(probes);
         check(handle.index.RoutePostings(plan->heap, plan->allowed.empty() ? nullptr : plan->allowed.data(),
                                          handle.rows, stats, capture), "RoutePostings");
         workspaces.retain();
@@ -408,11 +401,16 @@ extern "C" int vortex_spfresh_score(void *opaque, const SpFreshPostingBuffer *bu
             }
         }
         plan.scored = true;
-        SearchWorkspaces workspaces(handle, plan.max_check, plan.probes);
-        auto &workspace = routing_workspace(handle, plan.max_check, plan.probes);
-        workspace.m_deduper.clear();
-        for (auto id : plan.admitted_heads) {
-            workspace.m_deduper.CheckAndSet(id);
+        if (count) {
+            if (handle.scoring_rows) {
+                handle.scoring_rows->Clear();
+            } else {
+                handle.scoring_rows.emplace(handle.rows);
+#ifdef VORTEX_SPFRESH_TESTING
+                ++handle.scoring_table_allocations;
+#endif
+            }
+            for (const auto row : plan.admitted_heads) handle.scoring_rows->CheckAndSet(row);
         }
 #ifdef VORTEX_SPFRESH_TESTING
         auto *stats = &plan.stats;
@@ -425,7 +423,7 @@ extern "C" int vortex_spfresh_score(void *opaque, const SpFreshPostingBuffer *bu
             if (stats) {
                 stats->m_diskAccessCount += range.length / 4096;
             }
-            handle.index.ScorePostingRecords(plan.heap, workspace.m_deduper, buffers[i].data + range.record_offset,
+            handle.index.ScorePostingRecords(plan.heap, *handle.scoring_rows, buffers[i].data + range.record_offset,
                                              range.records, allowed, handle.rows, stats);
         }
         plan.heap.SortResult();
@@ -442,7 +440,6 @@ extern "C" int vortex_spfresh_score(void *opaque, const SpFreshPostingBuffer *bu
 #ifdef VORTEX_SPFRESH_TESTING
         handle.search_stats = plan.stats;
 #endif
-        workspaces.retain();
     });
 }
 
@@ -602,6 +599,7 @@ SpFreshWorkspaceStats vortex_spfresh_test_workspaces(void *opaque) {
         stats.heads = handle.bkt_workspace.get();
         stats.posting_member_bytes = handle.posting_member_bytes;
         stats.posting_owner_bytes = handle.posting_owner_bytes;
+        stats.scoring_table_allocations = handle.scoring_table_allocations;
         stats.direct_heads = handle.search_stats.m_directHeadCount;
         stats.direct_head_distances = handle.search_stats.m_directHeadDistances;
         stats.posting_distances = handle.search_stats.m_exCheck;
@@ -615,7 +613,7 @@ SpFreshWorkspaceStats vortex_spfresh_test_workspaces(void *opaque) {
         if (handle.spann_workspace) {
             auto &workspace = *handle.spann_workspace;
             stats.internal_results = handle.workspace_internal_results;
-            stats.check_capacity = workspace.m_deduper.MaxCheck();
+            stats.routing_max_check = handle.workspace_max_check;
             stats.posting_buffer_bytes = workspace.m_pageBuffers.empty() ? 0 : workspace.m_pageBuffers[0].GetPageSize();
             stats.selected_postings = static_cast<uint32_t>(workspace.m_postingIDs.size());
         }

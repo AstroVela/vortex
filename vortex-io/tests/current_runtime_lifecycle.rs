@@ -4,20 +4,53 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![expect(clippy::tests_outside_test_module)]
 
+use std::env;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::thread;
+use std::time::Duration;
 
 use futures::future;
 use futures::stream;
+use tempfile::NamedTempFile;
+use vortex_error::VortexResult;
+use vortex_error::vortex_err;
+use vortex_io::VortexReadAt;
 use vortex_io::runtime::BlockingRuntime;
 use vortex_io::runtime::Task;
 use vortex_io::runtime::current::CurrentThreadRuntime;
+use vortex_io::std_file::FileReadAt;
+
+#[test]
+fn file_size_from_the_only_blocking_worker() -> VortexResult<()> {
+    // smol reads the process-wide blocking pool size once.
+    if env::var("BLOCKING_MAX_THREADS").as_deref() != Ok("1") {
+        let status = Command::new(env::current_exe()?)
+            .args(["--exact", "file_size_from_the_only_blocking_worker"])
+            .env("BLOCKING_MAX_THREADS", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let file = NamedTempFile::new()?;
+    let runtime = CurrentThreadRuntime::new();
+    let reader = FileReadAt::open(file.path(), runtime.handle())?;
+    file.as_file().set_len(17)?;
+    let worker = runtime.handle().spawn_blocking(move || {
+        smol::block_on(smol::future::or(reader.size(), async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+            Err(vortex_err!("file size stalled on its own blocking worker"))
+        }))
+    });
+    assert_eq!(runtime.block_on(worker)?, 17);
+    Ok(())
+}
 
 #[test]
 fn direct_resource_drop() {

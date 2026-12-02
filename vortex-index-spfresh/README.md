@@ -233,7 +233,9 @@ handle costs a full artifact copy and retains its own in-memory head index,
 row map, and at most one SPANN/BKT search workspace pair after a successful call.
 The posting budget bounds the bytes of one pending query vector. Concurrent
 queries have independent plans and buffers. Head-index and deduplication memory
-are owned by the handle.
+are owned by the handle. The raw scorer allocates its visited-row bitmap on the
+first score with postings. It uses one 64-bit word per 64 rows and tracks the
+words touched by the last score. Its allocation is independent of `max_check`.
 
 Opening, importing and native CPU phases are blocking. The raw provider awaits
 posting I/O outside the process-wide native mutex. Each CPU call detaches its
@@ -250,10 +252,13 @@ the same handle with different routing budgets while a read is pending.
    It coalesces overlapping and adjacent extents up to 1 MiB, leaves gaps unread,
    and restores probe order with shared slices. Within one query the number
    of outstanding reads is limited by the source concurrency and a cap of 32. The local
-   file reader splits the batch across at most four blocking workers. Each worker
+   file reader splits the batch across at most four workers in a dedicated blocking
+   I/O pool shared by raw indexes. A caller can therefore drive a search from its
+   own blocking pool even when all of that pool's workers are busy. Each I/O worker
    reads its ranges into one aligned allocation and checks cancellation between reads.
 3. `vortex_spfresh_score` checks the count, lengths and alignment before reading
-   any posting buffer. It restores deduplication state, applies the owned filter
+   any posting buffer. It clears previously touched bitmap words, seeds the bitmap
+   with the plan's admitted head rows, applies the owned filter
    and scores in probe order. Dropping a pending Rust future destroys its
    plan. An already-dispatched OS read owns its descriptor and buffer until it
    returns. Synchronous C callers use the same prepare and score functions.
