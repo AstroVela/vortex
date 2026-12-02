@@ -16,10 +16,12 @@ import numpy as np
 MAX_CHECK = 4096
 PROBES = 64
 PAGES = 12
+MAX_SWAPS = 10
 TOP_K = 10
 MIN_RECALL_HITS = 8
 CPU_SET = [6, 7, 8, 9, 10, 11]
-SWAP_LIMITS = {"weighted_2": 2, "weighted_10": 10}
+SWAP_LIMITS = {"weighted_2": 2, "weighted_10": MAX_SWAPS}
+INDEXED_POLICY = "owner_indexed_10"
 
 
 def union(masks):
@@ -27,6 +29,19 @@ def union(masks):
     for mask in masks:
         result |= mask
     return result
+
+
+def bitmap_rows(bitmap):
+    for word_index, word in enumerate(bitmap):
+        bits = int(word)
+        while bits:
+            first = bits & -bits
+            yield word_index * 64 + first.bit_length() - 1
+            bits ^= first
+
+
+def row_weight(owner_count, nearest_rank):
+    return 1.0 / (owner_count * (1.0 + nearest_rank / PROBES) ** 2)
 
 
 def distances(vectors, query):
@@ -184,7 +199,7 @@ def replay_swaps(original, baseline, membership, coverage, rank):
             members[head].append(row)
             nearest = min(nearest, rank[head])
         visits += len(owners)
-        weights.append(1.0 / (len(owners) * (1.0 + nearest / PROBES) ** 2))
+        weights.append(row_weight(len(owners), nearest))
 
     selected = set(original)
     counts = [0] * len(membership)
@@ -237,6 +252,113 @@ def replay_swaps(original, baseline, membership, coverage, rank):
             covered = reachable
         assert len(selected) == len(original) and len(set(original) - selected) <= limit
         yield name, selected.copy(), covered, replacements.copy(), visits
+
+
+def replay_owner_indexed(original, baseline, membership, rank):
+    """Use the reverse owner table to admit only coverage-preserving pairs."""
+    selected = set(original)
+    replacements = []
+    rows = len(membership)
+    assert rows <= MAX_CHECK
+    if baseline.bit_count() == rows:
+        return selected, replacements, 0, 0
+
+    # One bitmap per scored head, plus four reused work buffers over matched rows.
+    bitmaps = np.zeros((len(rank) + 4, (rows + 63) // 64), dtype=np.uint64)
+    coverage = bitmaps[: len(rank)]
+    uncovered, seen, shared, scratch = bitmaps[len(rank) :]
+    weights = []
+    visits = 0
+    for row, owners in enumerate(membership):
+        word, bit = divmod(row, 64)
+        bit_mask = np.uint64(1 << bit)
+        nearest = len(rank)
+        for head in owners:
+            head_rank = rank[head]
+            coverage[head_rank, word] |= bit_mask
+            nearest = min(nearest, head_rank)
+        visits += len(owners)
+        weights.append(row_weight(len(owners), nearest))
+
+    uncovered.fill(np.iinfo(np.uint64).max)
+    uncovered[-1] >>= np.uint64((-rows) % 64)
+    for head in selected:
+        np.bitwise_not(coverage[rank[head]], out=scratch)
+        np.bitwise_and(uncovered, scratch, out=uncovered)
+
+    gains = {}
+    for attempt in range(MAX_SWAPS):
+        seen.fill(0)
+        shared.fill(0)
+        outgoing = sorted(selected, key=rank.__getitem__, reverse=True)
+        for old in outgoing:
+            mask = coverage[rank[old]]
+            np.bitwise_and(seen, mask, out=scratch)
+            np.bitwise_or(shared, scratch, out=shared)
+            np.bitwise_or(seen, mask, out=seen)
+        np.bitwise_not(shared, out=shared)
+        loss = seen
+
+        # Every legal incoming head must own all lost rows. The first loss
+        # gives the candidate owners, and the full mask checks each candidate.
+        eligible = {}
+        redundant = None
+        for old in outgoing:
+            np.bitwise_and(coverage[rank[old]], shared, out=loss)
+            witness = next(bitmap_rows(loss), None)
+            if witness is None:
+                redundant = old
+                break
+            owners = membership[witness]
+            visits += len(owners)
+            for new in owners:
+                if new in eligible:
+                    continue
+                mask = coverage[rank[new]]
+                np.bitwise_not(mask, out=scratch)
+                np.bitwise_and(loss, scratch, out=scratch)
+                if scratch.any():
+                    continue
+                np.bitwise_and(mask, uncovered, out=scratch)
+                if scratch.any():
+                    eligible[new] = old
+
+        candidates = rank if redundant is not None else eligible
+        best = None
+        for head in candidates:
+            head_rank = rank[head]
+            if head not in gains:
+                np.bitwise_and(coverage[head_rank], uncovered, out=scratch)
+                if not scratch.any():
+                    continue
+                # Preserve the reference sum's Float64 rounding and rank ties.
+                gain = 0.0
+                for row in bitmap_rows(scratch):
+                    gain += weights[row]
+                    visits += 1
+                gains[head] = gain
+            key = (-gains[head], head_rank, head)
+            if best is None or key < best:
+                best = key
+        if best is None:
+            break
+        _, _, new = best
+        old = eligible.get(new, redundant)
+        assert old is not None
+        selected.remove(old)
+        selected.add(new)
+        replacements.append([old, new])
+
+        np.bitwise_and(coverage[rank[new]], uncovered, out=scratch)
+        np.bitwise_xor(uncovered, scratch, out=uncovered)
+        # Only owners of newly covered rows can have different gains.
+        if attempt + 1 < MAX_SWAPS:
+            for row in bitmap_rows(scratch):
+                owners = membership[row]
+                visits += len(owners)
+                for head in owners:
+                    gains.pop(head, None)
+    return selected, replacements, visits, bitmaps.nbytes
 
 
 def summarize(cases, name):
@@ -319,13 +441,19 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
                 "swap_member_visits": 0,
                 "replacements": [],
             }
-            results = {"control": control, **dict.fromkeys(SWAP_LIMITS, control)}
+            results = {
+                "control": control,
+                **dict.fromkeys(SWAP_LIMITS, control),
+                INDEXED_POLICY: {**control, "peak_bitmap_bytes": 0},
+            }
             if ranked and len(selected) == PROBES:
                 eligible += 1
-                for name, replacement, covered, swaps, visits in replay_swaps(
-                    selected, reachable, membership, coverage, rank
-                ):
-                    assert len(replacement) <= PROBES and all(pages[head] <= PAGES for head in replacement)
+                variants = list(replay_swaps(selected, reachable, membership, coverage, rank))
+                indexed, swaps, visits, bitmap_bytes = replay_owner_indexed(selected, reachable, membership, rank)
+                variants.append((INDEXED_POLICY, indexed, union(coverage[h] for h in indexed), swaps, visits))
+                for name, replacement, covered, swaps, visits in variants:
+                    assert len(replacement) == len(selected) <= PROBES
+                    assert len(swaps) <= MAX_SWAPS and all(pages[head] <= PAGES for head in replacement)
                     assert reachable & ~covered == 0
                     results[name] = {
                         "recall_hits": recall(covered),
@@ -335,6 +463,11 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
                         "swap_member_visits": visits,
                         "replacements": swaps,
                     }
+                results[INDEXED_POLICY]["peak_bitmap_bytes"] = bitmap_bytes
+            reference = results["weighted_10"]
+            optimized = results[INDEXED_POLICY]
+            for field in ("replacements", "recall_hits", "logical_pages", "postings"):
+                assert optimized[field] == reference[field], (group, qid, field)
             cases.append(
                 {
                     "group": group,
@@ -348,10 +481,18 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
             )
     assert len(cases) == 408
     targets = [case for case in cases if case["results"]["control"]["recall_hits"] < MIN_RECALL_HITS]
+    summary = {name: summarize(cases, name) for name in ("control", *SWAP_LIMITS, INDEXED_POLICY)}
+    summary[INDEXED_POLICY]["peak_bitmap_bytes"] = max(
+        case["results"][INDEXED_POLICY]["peak_bitmap_bytes"] for case in cases
+    )
+    summary[INDEXED_POLICY]["higher_member_visit_cases"] = sum(
+        case["results"][INDEXED_POLICY]["member_visits"] > case["results"]["weighted_10"]["member_visits"]
+        for case in cases
+    )
     return {
         "queries": len(cases),
         "full_ranked_shortlists": eligible,
-        "summary": {name: summarize(cases, name) for name in ("control", *SWAP_LIMITS)},
+        "summary": summary,
         "targets": targets,
         "cases": cases,
     }
@@ -383,7 +524,12 @@ def main():
         cpu=CPU_SET,
         native_artifact_sha256=digests,
         control_native_sha256=hashlib.sha256((json.dumps(native) + "\n").encode()).hexdigest(),
-        budgets={"head_checks": MAX_CHECK, "postings": PROBES, "pages_per_posting": PAGES},
+        budgets={
+            "head_checks": MAX_CHECK,
+            "postings": PROBES,
+            "pages_per_posting": PAGES,
+            "max_replacements": MAX_SWAPS,
+        },
         gate_passed={
             name: metrics["targets_passing"] == len(report["targets"]) == 5 and metrics["new_below_0_8"] == 0
             for name, metrics in report["summary"].items()

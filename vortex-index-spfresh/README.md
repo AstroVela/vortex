@@ -502,8 +502,8 @@ posting IDs and counters for all 408 queries. The control report SHA-256 was
 `9796b8545346eae3666eed74f1b9abc463e9a93b6adbd694e71cbe5193be1749`.
 [Signed input and control](https://github.com/AstroVela/ducklake/pull/119)
 
-The native control runs the existing search. Both replays reuse its scored
-heads and apply the same weighted policy to each of the 211 full ranked
+The native control runs the existing search. The reference replays reuse its
+scored heads and apply the same weighted policy to each of the 211 full ranked
 shortlists, with a limit of two or ten replacements. Each replacement
 preserves every already reachable matching row. It prioritizes the sum of
 new row weights, breaks ties by head distance and ID, and picks the farthest
@@ -513,18 +513,36 @@ zero-based ranks. The replay checks the exact Recall@10 of each reachable
 set against the visible Float32 rows. All 408 cases use the same limits of
 4,096 checks, 64 postings and 12 pages per posting.
 
+The owner-indexed replay preserves the ten-replacement policy. For each
+outgoing head it finds rows covered only by that head. It uses the owners of
+the first such row to enumerate incoming candidates, then checks the full
+loss mask against each candidate. A redundant outgoing head makes every
+head that adds coverage eligible. The replay calculates weighted gain on
+demand and invalidates cached gains only for the owners of newly covered
+rows. It checks the ordered replacements, Recall@10, logical pages and
+posting counts against the ten-replacement reference for every query.
+
 | Policy | Mean Recall@10 | Below 0.8 | New below 0.8 | Logical posting pages | Member entries visited |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Native control | 0.9801 | 5 | 0 | 88,504 | 1,467,220 |
 | At most 2 weighted replacements | 0.9843 | 3 | 0 | 89,314 | 3,455,348 |
 | At most 10 weighted replacements | 0.9892 | 0 | 0 | 91,607 | 4,479,261 |
+| Owner-indexed, at most 10 | 0.9892 | 0 | 0 | 91,607 | 2,640,638 |
 
 Logical pages sum the page counts of the selected postings. The membership
 column counts table entries read by ranked owner admission and coverage
-selection, plus the replay's additional reads of matched memberships to
-build weights, initialize coverage, scan each attempted replacement and apply
-successful replacements. Each read counts again on a later pass. The other
-native routes reuse the control outcome in the full matrix.
+selection and reads of matched memberships during replay. The indexed replay
+counts reverse owner entries read to build masks and weights, find candidate
+owners and invalidate cached gains. It also counts each matched row visited
+when calculating a candidate's gain. The other native routes reuse the control
+outcome in the full matrix.
+
+The indexed replay reduces replacement visits from 3,012,041 to 1,173,418.
+With ranked selection included, total visits fall by 41.1% and the maximum
+per query falls from 48,293 to 32,147. Its peak bitmap allocation is
+1,604,096 bytes (1.53 MiB), measured from the allocated buffer in the 4,096-row
+overlap groups. The buffer holds one bitmap per scored head and four reused
+work bitmaps. Each bitmap is padded to a 64-bit word over the matching rows.
 
 | Clustered rows and zero-based query | Native Recall@10 | At most 2 | At most 10 |
 | --- | ---: | ---: | ---: |
@@ -534,10 +552,10 @@ native routes reuse the control outcome in the full matrix.
 | 512, 18 | 0.6 | 0.8 | 0.8 |
 | 512, 22 | 0.5 | 0.5 | 0.9 |
 
-The ten-replacement replay passes the gate of five targets at or above 0.8
-and zero new failures across the matrix. Its five targets use 1,063 logical
-pages and 103,412 member entry visits, up from 865 pages and 14,134 visits
-in the control. The initial study also measured the two-slot exact and
+Both ten-replacement replays pass the gate of five targets at or above 0.8
+and zero new failures across the matrix. The five targets use 1,063 logical
+pages, with 103,412 member visits in the reference and 40,367 in the indexed
+replay. The initial study also measured the two-slot exact and
 distance-and-coverage frontier bounds.
 [Initial two-slot evidence](https://github.com/AstroVela/vortex/blob/f8ec41075eb5af968331af82856ab1e6e605ea70/vortex-index-spfresh/README.md#two-slot-replacements-for-clustered-filters)
 
@@ -551,13 +569,14 @@ group. Use the matching sealed `native` directory for `NATIVE_ROOT`.
 taskset -c 6-11 cmake --build "$VORTEX_SPFRESH_NATIVE" --target spfresh_posting_swap_probe
 taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
   --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
-  --probe "$VORTEX_SPFRESH_NATIVE/libspfresh_posting_swap_probe.so" > posting-swap-budget-matrix.json
+  --probe "$VORTEX_SPFRESH_NATIVE/libspfresh_posting_swap_probe.so" > posting-swap-indexed-matrix.json
 ```
 
 The report records per-query recall hits out of ten, logical pages, member
-entry visits and replacements, along with the six sealed file digests. Two
-independent native opens produced the same report SHA-256
-`4d035f83c5fbe956a5c1a788ab9f86ca6a33de6981e67c2b22c6555621772264`.
+visits, ordered replacements and the indexed replay's peak bitmap bytes,
+along with the six sealed file digests. Two independent native opens
+produced the same report SHA-256
+`965e05ff6efd257c36c28a93c296a2ff152293d81348abc36736338fb9384021`.
 
 ## RaBitQ coarse search and lazy reranking (bundle version 2)
 
