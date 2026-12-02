@@ -494,7 +494,7 @@ These synthetic native-ID masks are benchmark inputs, not attribute predicates.
 spfresh_benchmark bridge-filter NATIVE_ROOT QUERIES.f32bin ROWS K MAX_CHECK INTERNAL_RESULTS POSTING_PAGES WARMUP_ROUNDS ROUNDS OUTPUT.csv FILTER_STRIDE
 ```
 
-### Two-slot replacements for clustered filters
+### Bounded weighted posting replacements for clustered filters
 
 The opt-in replay opens the sealed 30,000-row SIFT input at DuckLake snapshot
 130 and index revision 2. Its native control reproduced the ordered hits,
@@ -502,33 +502,44 @@ posting IDs and counters for all 408 queries. The control report SHA-256 was
 `9796b8545346eae3666eed74f1b9abc463e9a93b6adbd694e71cbe5193be1749`.
 [Signed input and control](https://github.com/AstroVela/ducklake/pull/119)
 
-The variants replay up to two replacements within each full ranked shortlist.
-They retain every allowed row covered by the previous shortlist and choose
-among heads that add coverage. The three orders prioritize head distance,
-new row count, or new row weight. The weight is inverse replica count times
-the inverse square of `1 + nearest owning head rank / 64`, using zero-based
-ranks. Recall is computed from the exact Float32 vectors reachable by each
-shortlist. This evaluation uses 4,096 checks, 64 slots and 12 pages per posting.
+The native control runs the existing search. Both replays reuse its scored
+heads and apply the same weighted policy to each of the 211 full ranked
+shortlists, with a limit of two or ten replacements. Each replacement
+preserves every already reachable matching row. It prioritizes the sum of
+new row weights, breaks ties by head distance and ID, and picks the farthest
+eligible outgoing head. The weight of a row is its inverse number of owning
+heads times the inverse square of `1 + nearest owning head rank / 64`, using
+zero-based ranks. The replay checks the exact Recall@10 of each reachable
+set against the visible Float32 rows. All 408 cases use the same limits of
+4,096 checks, 64 postings and 12 pages per posting.
 
-| Clustered rows and zero-based query | Control | Nearest | Coverage | Weighted coverage | Two-slot oracle retaining coverage | Two-slot oracle on the distance and coverage frontier |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 256, 21 | 0.6 | 0.6 | 0.6 | 0.7 | 0.9 | 0.8 |
-| 512, 8 | 0.5 | 0.5 | 0.6 | 0.5 | 0.9 | 0.8 |
-| 512, 11 | 0.7 | 0.8 | 0.8 | 0.8 | 0.9 | 0.8 |
-| 512, 18 | 0.6 | 0.6 | 0.7 | 0.8 | 0.9 | 0.7 |
-| 512, 22 | 0.5 | 0.5 | 0.5 | 0.5 | 0.9 | 0.6 |
+| Policy | Mean Recall@10 | Below 0.8 | New below 0.8 | Logical posting pages | Member entries visited |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native control | 0.9801 | 5 | 0 | 88,504 | 1,467,220 |
+| At most 2 weighted replacements | 0.9843 | 3 | 0 | 89,314 | 3,455,348 |
+| At most 10 weighted replacements | 0.9892 | 0 | 0 | 91,607 | 4,479,261 |
 
-Of 211 full ranked shortlists, each variant changed 139. All three preserved
-the exact reachable recall of the previously passing queries or improved it.
-Weighted coverage passed two of the five target queries. The adoption gate
-requires all five at Recall@10 of at least 0.8 and zero new failures in the full matrix.
+Logical pages sum the page counts of the selected postings. The membership
+column counts table entries read by ranked owner admission and coverage
+selection, plus the replay's additional reads of matched memberships to
+build weights, initialize coverage, scan each attempted replacement and apply
+successful replacements. Each read counts again on a later pass. The other
+native routes reuse the control outcome in the full matrix.
 
-The retaining oracle can choose any additions and proves that two redundant
-slots suffice for 0.9 on each target. The frontier oracle chooses any removals
-from two distinct original slots. At each step it admits only additions that
-are undominated by head distance and newly covered row count against the
-current shortlist. Even with exact recall to choose from that frontier,
-queries 18 and 22 remain below 0.8.
+| Clustered rows and zero-based query | Native Recall@10 | At most 2 | At most 10 |
+| --- | ---: | ---: | ---: |
+| 256, 21 | 0.6 | 0.7 | 0.8 |
+| 512, 8 | 0.5 | 0.5 | 0.9 |
+| 512, 11 | 0.7 | 0.8 | 0.8 |
+| 512, 18 | 0.6 | 0.8 | 0.8 |
+| 512, 22 | 0.5 | 0.5 | 0.9 |
+
+The ten-replacement replay passes the gate of five targets at or above 0.8
+and zero new failures across the matrix. Its five targets use 1,063 logical
+pages and 103,412 member entry visits, up from 865 pages and 14,134 visits
+in the control. The initial study also measured the two-slot exact and
+distance-and-coverage frontier bounds.
+[Initial two-slot evidence](https://github.com/AstroVela/vortex/blob/f8ec41075eb5af968331af82856ab1e6e605ea70/vortex-index-spfresh/README.md#two-slot-replacements-for-clustered-filters)
 
 The replay requires Python 3.11 or later, NumPy, and the archived native plan
 from the signed input.
@@ -540,8 +551,13 @@ group. Use the matching sealed `native` directory for `NATIVE_ROOT`.
 taskset -c 6-11 cmake --build "$VORTEX_SPFRESH_NATIVE" --target spfresh_posting_swap_probe
 taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
   --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
-  --probe "$VORTEX_SPFRESH_NATIVE/libspfresh_posting_swap_probe.so" > posting-swap-proof.json
+  --probe "$VORTEX_SPFRESH_NATIVE/libspfresh_posting_swap_probe.so" > posting-swap-budget-matrix.json
 ```
+
+The report records per-query recall hits out of ten, logical pages, member
+entry visits and replacements, along with the six sealed file digests. Two
+independent native opens produced the same report SHA-256
+`4d035f83c5fbe956a5c1a788ab9f86ca6a33de6981e67c2b22c6555621772264`.
 
 ## RaBitQ coarse search and lazy reranking (bundle version 2)
 
