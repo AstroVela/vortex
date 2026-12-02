@@ -494,6 +494,142 @@ These synthetic native-ID masks are benchmark inputs, not attribute predicates.
 spfresh_benchmark bridge-filter NATIVE_ROOT QUERIES.f32bin ROWS K MAX_CHECK INTERNAL_RESULTS POSTING_PAGES WARMUP_ROUNDS ROUNDS OUTPUT.csv FILTER_STRIDE
 ```
 
+### Bounded weighted posting replacements for clustered filters
+
+The opt-in replay opens the sealed 30,000-row SIFT input at DuckLake snapshot
+130 and index revision 2. Its native control reproduced the ordered hits,
+posting IDs and counters for all 408 queries. The control report SHA-256 was
+`9796b8545346eae3666eed74f1b9abc463e9a93b6adbd694e71cbe5193be1749`.
+[Signed input and control](https://github.com/AstroVela/ducklake/pull/119)
+
+The native control runs the existing search. The reference replays reuse its
+scored heads and apply the same weighted policy to each of the 211 full ranked
+shortlists, with a limit of two or ten replacements. Each replacement
+preserves every already reachable matching row. It prioritizes the sum of
+new row weights, breaks ties by head distance and ID, and picks the farthest
+eligible outgoing head. The weight of a row is its inverse number of owning
+heads times the inverse square of `1 + nearest owning head rank / 64`, using
+zero-based ranks. The replay checks the exact Recall@10 of each reachable
+set against the visible Float32 rows. All 408 cases use the same limits of
+4,096 checks, 64 postings and 12 pages per posting.
+
+The owner-indexed replay preserves the ten-replacement policy. For each
+outgoing head it finds rows covered only by that head. It uses the owners of
+the first such row to enumerate incoming candidates, then checks the full
+loss mask against each candidate. A redundant outgoing head makes every
+head that adds coverage eligible. The replay calculates weighted gain on
+demand and invalidates cached gains only for the owners of newly covered
+rows. It checks the ordered replacements, Recall@10, logical pages and
+posting counts against the ten-replacement reference for every query.
+
+The opt-in native probe applies the indexed policy during SPFresh routing.
+It stages the full ranked shortlist, replaces postings using the loaded
+reverse owner table, and admits head hits only after the shortlist is final.
+The existing prepare, read and score path then reads those posting ranges.
+The matrix alternates control and indexed queries on the same open handle.
+It checks the ordered replacements, final posting IDs, ordered hit IDs and
+scores, head check counts and logical pages against the replay for all 408
+queries. The 197 queries outside the full ranked shortlist case reproduce
+the control records.
+
+| Policy | Mean Recall@10 | Below 0.8 | New below 0.8 | Logical posting pages | Member entries visited |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native control | 0.9801 | 5 | 0 | 88,504 | 1,467,220 |
+| At most 2 weighted replacements | 0.9843 | 3 | 0 | 89,314 | 3,455,348 |
+| At most 10 weighted replacements | 0.9892 | 0 | 0 | 91,607 | 4,479,261 |
+| Owner-indexed, at most 10 | 0.9892 | 0 | 0 | 91,607 | 2,640,638 |
+| Native owner-indexed, at most 10 | 0.9892 | 0 | 0 | 91,607 | 2,640,638 |
+
+Logical pages sum the page counts of the selected postings. The membership
+column counts table entries read by ranked owner admission and coverage
+selection and reads of matched memberships during replay. The indexed replay
+counts reverse owner entries read to build masks and weights, find candidate
+owners and invalidate cached gains. It also counts each matched row visited
+when calculating a candidate's gain. The other native routes reuse the control
+outcome in the full matrix.
+
+The indexed replay reduces replacement visits from 3,012,041 to 1,173,418.
+With ranked selection included, total visits fall by 41.1% and the maximum
+per query falls from 48,293 to 32,147. Its peak bitmap allocation is
+1,604,096 bytes (1.53 MiB), measured from the allocated buffer in the 4,096-row
+overlap groups. The buffer holds one bitmap per scored head and four reused
+work bitmaps. Each bitmap is padded to a 64-bit word over the matching rows.
+The native probe records the same 1,173,418 replacement member visits on
+this input. Its allocated bitmap buffer peaks at 1,603,584 bytes with one
+bitmap per scored head and three reused work bitmaps.
+
+| Clustered rows and zero-based query | Native Recall@10 | At most 2 | At most 10 |
+| --- | ---: | ---: | ---: |
+| 256, 21 | 0.6 | 0.7 | 0.8 |
+| 512, 8 | 0.5 | 0.5 | 0.9 |
+| 512, 11 | 0.7 | 0.8 | 0.8 |
+| 512, 18 | 0.6 | 0.8 | 0.8 |
+| 512, 22 | 0.5 | 0.5 | 0.9 |
+
+Both ten-replacement replays pass the gate of five targets at or above 0.8
+and zero new failures across the matrix. The five targets use 1,063 logical
+pages, with 103,412 member visits in the reference and 40,367 in the indexed
+replay. The initial study also measured the two-slot exact and
+distance-and-coverage frontier bounds.
+[Initial two-slot evidence](https://github.com/AstroVela/vortex/blob/f8ec41075eb5af968331af82856ab1e6e605ea70/vortex-index-spfresh/README.md#two-slot-replacements-for-clustered-filters)
+
+The replay requires Python 3.11 or later, NumPy, and the archived native plan
+from the signed input. Use a separate `PROBE_BUILD` directory and a pinned
+`SPFRESH_SOURCE` checkout with the current `native/static-only.patch` applied.
+The plan records the ordered `points`, the little-endian hex allow bitmaps in
+`masks` and the `affinity` list. A JSON null mask denotes the unrestricted
+group. Use the matching sealed `native` directory for `NATIVE_ROOT`.
+
+```sh
+taskset -c 6-11 cmake -S vortex-index-spfresh/native -B "$PROBE_BUILD" \
+  -DSPFRESH_SOURCE="$SPFRESH_SOURCE" -DCMAKE_BUILD_TYPE=Release \
+  -DVORTEX_SPFRESH_POSTING_SWAP_PROBE=ON
+taskset -c 6-11 cmake --build "$PROBE_BUILD" --target spfresh_posting_swap_probe
+taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
+  --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
+  --probe "$PROBE_BUILD/libspfresh_posting_swap_probe.so" > native-indexed-posting-matrix.json
+```
+
+The report records per-query recall hits out of ten, logical pages, member
+visits, ordered replacements, bitmap bytes and actual native hits and
+posting IDs, along with the six sealed file digests. Two independent native
+opens produced the same report SHA-256
+`02747b3caaf52629879e9aedd1d08e50fa43c1a18e90984cb1b7159540ada2b8`.
+The indexed native records have SHA-256
+`6978c25c8fa5af4e38e214065f418d1b3dce2ebfde99bc3ff4606db0f7494124`.
+
+#### Routed posting ranges
+
+Use the same six archived native files and row mapping with `import_bundle`
+at `SPFRESH_FORMAT_VERSION` to produce the routed artifacts. Pass the
+`spfresh` artifact directory as `ROUTED_BUNDLE`. The replay copies the
+verified head files and `native/routing.bin` into a private routing
+directory and opens it with the original posting object's length. The caller
+uses `posting-pages.sha256` to authenticate each page read from the original
+posting object before calling the existing native scorer.
+
+```sh
+taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
+  --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
+  --probe "$PROBE_BUILD/libspfresh_posting_swap_probe.so" \
+  --routed-bundle "$ROUTED_BUNDLE" > routed-indexed-posting-matrix.json
+```
+
+The routed control and indexed probe reproduce all 408 corresponding native
+records, including hit order, replacements and logical pages. The replay
+checks each range's offset, length, record offset and count in posting order.
+The caller issues one authenticated `pread` per returned range, including
+each occurrence of an overlapping range.
+
+| Routed policy | Range reads | Bytes read | Logical posting pages |
+| --- | ---: | ---: | ---: |
+| Native control | 25,518 | 362,512,384 | 88,504 |
+| Native owner-indexed, at most 10 | 25,518 | 375,222,272 | 91,607 |
+
+The routing and page manifest were derived with the existing Vortex sealing
+logic. Two independent seals and opens produced the same report SHA-256
+`336e8fac4e6a6d6af75345f15bb2ef78e37ab1b90ba94280fd1328dc2e80eac4`.
+
 ## RaBitQ coarse search and lazy reranking (bundle version 2)
 
 The static builder can retain the existing SPFresh BKT navigation and original
