@@ -82,9 +82,12 @@ may retain their own format; mapping and auxiliary columns may use Vortex files.
 `IndexStore` provides whole-object IO and optional `as_local_files()` access for
 path-based backends. `LocalIndexFiles` imports files with bounded streaming IO
 and materializes verified, isolated local copies held by a `LocalArtifactLease`.
-Stores without this capability return `None`; providers requiring paths must
-reject them explicitly. Range reads and shared local caching remain future work.
-An object-store catalog does not imply that SPFresh can query objects remotely.
+Providers that need paths require the local file capability. A store can also
+expose a manifest-bound artifact through `range_reader`. A raw SPFresh version
+3 index can keep its bound posting object in versioned object storage. Queries
+read and verify only the selected posting pages. The head index, sealed routing
+and other metadata still open from local files. Catalog integration and shared
+node caching are separate roadmap milestones.
 
 ## Read interfaces
 

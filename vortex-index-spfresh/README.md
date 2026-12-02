@@ -529,8 +529,9 @@ The probability bound scales by `min(1, epsilon / sqrt(d - 1))`; dimension 1 use
 the deterministic bound. Epsilon must be finite and positive. These are
 per-comparison probabilistic bounds, not a dataset-wide recall guarantee. Tune
 and measure recall before choosing this mode. Explicit
-`"rabitq":{"kind":"deterministic"}` selects the conservative path. Version-1
-indexes reject RaBitQ query options. `search_pages` still must match the bundle.
+`"rabitq":{"kind":"deterministic"}` selects the conservative path for version 2.
+Raw Float32 version 3 accepts the shared search options. `search_pages` must
+match the bundle.
 
 At 1536 dimensions the **code alone** is 192 bytes instead of 6144 bytes for f32.
 Each vector additionally stores three f64 correction values and an 8-byte original
