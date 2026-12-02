@@ -136,6 +136,68 @@ impl VortexReadAt for Origin {
 }
 
 #[tokio::test]
+async fn dropping_cache_retains_the_directory_until_disk_close_finishes() -> VortexResult<()> {
+    for cancel_close in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let options = options()?;
+        let cache = Arc::new(TieredReadCache::open(dir.path(), options).await?);
+        let source = Origin::new();
+        let reader = source.attach(&cache, "fixture", "obj?v=1")?;
+        reader.read_at(0, 2 * BLOCK, Alignment::none()).await?;
+        drop(reader);
+        let owner = Arc::into_inner(cache).ok_or_else(|| vortex_err!("Outstanding reader"))?;
+        let contender = File::open(dir.path().join("owner.lock"))?;
+        if cancel_close {
+            let mut closing = Box::pin(owner.close());
+            assert!(futures::poll!(&mut closing).is_pending());
+            drop(closing);
+        } else {
+            drop(owner);
+        }
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match contender.try_lock() {
+                    Ok(()) => return Ok(()),
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => return Err(vortex_err!("Could not obtain cache lock: {error}")),
+                }
+            }
+        })
+        .await
+        .map_err(|e| vortex_err!("Cache shutdown did not release the directory: {e}"))??;
+        drop(contender);
+
+        let reopened = Arc::new(TieredReadCache::open(dir.path(), options).await?);
+        let reader = source.attach(&reopened, "fixture", "obj?v=1")?;
+        reader.read_at(0, 2 * BLOCK, Alignment::none()).await?;
+        assert_eq!(*source.calls.lock(), [(0, 2 * BLOCK)]);
+        drop(reader);
+        Arc::into_inner(reopened)
+            .ok_or_else(|| vortex_err!("Outstanding reader after reopen"))?
+            .close()
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_cache_device_path_returns_an_open_error() -> VortexResult<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("blocks"), b"regular file")?;
+    assert!(TieredReadCache::open(dir.path(), options()?).await.is_err());
+    let lock = File::open(dir.path().join("owner.lock"))?;
+    lock.try_lock()
+        .map_err(|e| vortex_err!("Failed cache open left its directory locked: {e}"))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn warm_disk_recovers_aligned_ranges_and_isolates_versions_and_scopes() -> VortexResult<()> {
     let dir = tempfile::tempdir()?;
     let source = Origin::new();

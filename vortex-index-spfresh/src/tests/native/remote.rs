@@ -2,9 +2,15 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #[cfg(feature = "tiered-cache")]
+use std::io::Read;
+#[cfg(feature = "tiered-cache")]
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "tiered-cache")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "tiered-cache")]
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 #[cfg(feature = "tiered-cache")]
@@ -57,8 +63,13 @@ use super::prepare;
 use super::provider;
 use super::session;
 use super::vector;
+#[cfg(feature = "tiered-cache")]
+use crate::SpFreshBuildOptions;
 use crate::SpFreshLimits;
 use crate::SpFreshProvider;
+
+#[cfg(feature = "tiered-cache")]
+mod static_base;
 
 struct Trace {
     source: Arc<dyn VortexReadAt>,
@@ -100,6 +111,18 @@ async fn close_cache(cache: Arc<TieredReadCache>) -> VortexResult<()> {
         .ok_or_else(|| vortex_err!("Posting index still owns the node cache"))?
         .close()
         .await
+}
+
+#[cfg(feature = "tiered-cache")]
+fn cache_options() -> TieredReadOptions {
+    TieredReadOptions {
+        memory_bytes: 128 * 1024,
+        disk_bytes: 16 * 1024 * 1024,
+        block_bytes: 4096,
+        in_flight_bytes: 16 * 1024,
+        max_range_bytes: 16 * 1024 * 1024,
+        concurrency: NonZeroUsize::MIN,
+    }
 }
 
 #[cfg(feature = "tiered-cache")]
@@ -226,14 +249,7 @@ impl PostingQuery<'_> {
     #[cfg(feature = "tiered-cache")]
     async fn assert_cached(&self, traced: &Arc<Trace>, sound: bool) -> VortexResult<()> {
         let cache_dir = self.root.join("node-cache");
-        let options = TieredReadOptions {
-            memory_bytes: 128 * 1024,
-            disk_bytes: 16 * 1024 * 1024,
-            block_bytes: 4096,
-            in_flight_bytes: 16 * 1024,
-            max_range_bytes: 16 * 1024 * 1024,
-            concurrency: NonZeroUsize::MIN,
-        };
+        let options = cache_options();
         let scope = TieredReadScope::new(
             "remote-fixture".into(),
             Arc::new(|| futures::future::ready(Ok(())).boxed()),
@@ -394,6 +410,107 @@ async fn query_versions(
 #[tokio::test]
 async fn sealed_open_reads_only_the_selected_posting_and_rejects_corruption() -> VortexResult<()> {
     query_versions(None, ReadMode::Direct).await
+}
+
+#[cfg(feature = "tiered-cache")]
+#[tokio::test]
+async fn revoked_view_cannot_return_a_head_only_result() -> VortexResult<()> {
+    let root = tempfile::tempdir()?;
+    const HEADS: usize = 224;
+    let (store, metadata, control) = super::builder::prepare_with_options(
+        root.path(),
+        &session(TokioRuntime::current())?,
+        &SpFreshBuildOptions {
+            format_version: crate::SPFRESH_FORMAT_VERSION,
+            dimension: 8,
+            head_count: u32::try_from(HEADS)?,
+            posting_page_limit: 12,
+            replicas: 1,
+            rabitq: None,
+        },
+    )
+    .await?;
+    let posting = metadata
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.path == "spfresh/native/postings.bin")
+        .ok_or_else(|| vortex_err!("Missing posting artifact"))?;
+    let headers = store.read(posting).await?;
+    let empty = headers[16..16 + HEADS * 12]
+        .chunks_exact(12)
+        .position(|entry| entry[6..10] == [0; 4])
+        .ok_or_else(|| vortex_err!("No head without posting records"))?;
+    let head_ids = metadata
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.path == "spfresh/native/head_ids.bin")
+        .ok_or_else(|| vortex_err!("Missing head ID artifact"))?;
+    let ids = store.read(head_ids).await?;
+    let mut id_bytes = [0; 8];
+    (&ids[empty * 8..][..8]).read_exact(&mut id_bytes)?;
+    let id = u16::try_from(u64::from_le_bytes(id_bytes))?;
+    let row = super::rows()[usize::from(id)];
+    let filter = RowFilter::try_new(
+        control.snapshot.clone(),
+        Some([row].into()),
+        Default::default(),
+    )?;
+    let expected = [SearchHit { row, distance: 0.0 }];
+    let trial = PostingQuery {
+        root: root.path(),
+        control: &control,
+        posting,
+        metadata_bytes: metadata.artifacts.iter().map(|a| a.size).sum::<u64>() - posting.size,
+        query: &vector(id),
+        opts: &options(1)?,
+        filter: &filter,
+        expected: &expected,
+    };
+    let tracer = Arc::new(Trace {
+        source: Arc::new(
+            ObjectStoreReadAt::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                ObjectPath::from("postings.bin"),
+                TokioRuntime::current(),
+            )
+            .with_version(
+                "s3://fixture/postings.bin"
+                    .parse()
+                    .map_err(|e| vortex_err!("Fixture posting URL: {e}"))?,
+                "first".into(),
+                posting.size,
+            )?,
+        ),
+        ranges: Mutex::default(),
+    });
+    let cache = Arc::new(TieredReadCache::open(&root.path().join("cache"), cache_options()).await?);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let access = TieredReadScope::new("fixture".into(), {
+        let allowed = Arc::clone(&allowed);
+        Arc::new(move || {
+            let result = if allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(vortex_err!("Fixture view revoked"))
+            };
+            futures::future::ready(result).boxed()
+        })
+    })?;
+    let provider = trial
+        .provider()?
+        .with_posting_cache(Arc::clone(&cache), access);
+    let index = trial.open(&provider, &tracer).await?;
+    assert_eq!(trial.search(index.as_ref()).await?, expected);
+    assert!(tracer.ranges.lock().is_empty());
+    allowed.store(false, Ordering::Release);
+    let revoked = trial.search(index.as_ref()).await;
+    assert!(revoked.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
+    let reopened = trial.open(&provider, &tracer).await;
+    assert!(reopened.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
+    assert!(tracer.ranges.lock().is_empty());
+    drop(index);
+    drop(provider);
+    close_cache(cache).await
 }
 
 fn minio_fixture() -> VortexResult<(Arc<dyn ObjectStore>, String)> {

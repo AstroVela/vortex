@@ -298,6 +298,11 @@ To exercise replacement on a versioned MinIO bucket, set
 `cargo test -p vortex-index-spfresh --features native minio_replacement -- --ignored`.
 The test writes two versions under a unique key and requires each query to read
 only its selected range. Use an isolated test bucket with lifecycle cleanup.
+With the same settings, run
+`cargo test -p vortex-index-spfresh --features tiered-cache minio_static_base -- --ignored --nocapture`
+for a 30,000-row static generation. The test stages versioned metadata in an
+empty directory, checks ranked results against the local seal, and records
+cold and hot posting reads across a cache reopen.
 
 The earlier mmap implementation's measurements are archived in the
 [posting view benchmark](POSTING_VIEW_BENCHMARK.md).

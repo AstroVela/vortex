@@ -10,6 +10,7 @@ use std::hash::DefaultHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::Path;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -28,9 +29,11 @@ use futures::future::Either;
 use futures::stream;
 use ring::digest;
 use slatedb_common::single_flight::SingleFlight;
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -105,19 +108,26 @@ impl TieredReadScope {
         vortex_ensure!(!domain.is_empty(), "Tiered reads require an access domain");
         Ok(Self { domain, authorize })
     }
+
+    /// Check the same live authorization used for the scope's byte reads.
+    pub async fn authorize(&self) -> VortexResult<()> {
+        Compat::new(async { (self.authorize)().await }).await
+    }
 }
 
 /// One node's shared memory and disk block cache.
 ///
 /// Reuse the same instance for readers in the node. The directory is exclusive to
-/// this instance. Drive opening in the node's long-lived runtime.
+/// this instance. Open it in the node's long-lived runtime and keep that runtime
+/// running through shutdown.
 pub struct TieredReadCache {
     blocks: BlockCache,
     in_flight: SingleFlight<Vec<u8>, Bytes>,
     remote_bytes: Semaphore,
     remote_requests: Semaphore,
     options: TieredReadOptions,
-    _directory_lock: File,
+    runtime: Handle,
+    directory_lock: Option<File>,
 }
 
 impl std::fmt::Debug for TieredReadCache {
@@ -144,57 +154,87 @@ impl TieredReadCache {
         );
         let directory = directory.to_owned();
         Compat::new(async move {
-            tokio::fs::create_dir_all(&directory).await?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(directory.join("owner.lock"))?;
-            lock.try_lock()
-                .map_err(|e| vortex_err!("Cannot lock Vortex cache directory: {e}"))?;
-            let device = FsDeviceBuilder::new(directory.join("blocks"))
-                .with_capacity(options.disk_bytes)
-                .build()
-                .map_err(|e| vortex_err!("Cannot open Vortex cache device: {e}"))?;
-            let blocks = HybridCache::builder()
-                .with_policy(HybridCachePolicy::WriteOnInsertion)
-                .memory(options.memory_bytes)
-                .with_shards(1)
-                .with_hash_builder(BuildHasherDefault::<DefaultHasher>::default())
-                .with_weighter(|key: &Vec<u8>, data: &Bytes| key.len() + data.len())
-                .storage()
-                .with_io_engine_config(PsyncIoEngineConfig::new())
-                .with_engine_config(
-                    BlockEngineConfig::new(device)
-                        .with_block_size(DISK_REGION_BYTES)
-                        .with_buffer_pool_size(2 * DISK_REGION_BYTES)
-                        .with_indexer_shards(4)
-                        .with_clean_block_threshold(1)
-                        .with_flushers(1)
-                        .with_reclaimers(1)
-                        .with_recover_concurrency(1),
-                )
-                .build()
+            // Recovery keeps its lock until initialization finishes, even if its caller cancels.
+            tokio::spawn(Self::open_storage(directory, options))
                 .await
-                .map_err(|e| vortex_err!("Cannot start Vortex tiered cache: {e}"))?;
-            Ok(Self {
-                blocks,
-                in_flight: SingleFlight::new(),
-                remote_bytes: Semaphore::new(options.in_flight_bytes),
-                remote_requests: Semaphore::new(options.concurrency.get()),
-                options,
-                _directory_lock: lock,
-            })
+                .map_err(|e| vortex_err!("Vortex cache startup task failed: {e}"))?
         })
         .await
     }
 
-    /// Finish pending writes before closing this cache.
-    pub async fn close(self) -> VortexResult<()> {
-        Compat::new(self.blocks.close())
+    async fn open_storage(directory: PathBuf, options: TieredReadOptions) -> VortexResult<Self> {
+        tokio::fs::create_dir_all(&directory).await?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("owner.lock"))?;
+        lock.try_lock()
+            .map_err(|e| vortex_err!("Cannot lock Vortex cache directory: {e}"))?;
+        let blocks_dir = directory.join("blocks");
+        tokio::fs::create_dir_all(&blocks_dir).await?;
+        let device = FsDeviceBuilder::new(blocks_dir)
+            .with_capacity(options.disk_bytes)
+            .build()
+            .map_err(|e| vortex_err!("Cannot open Vortex cache device: {e}"))?;
+        let blocks = HybridCache::builder()
+            .with_policy(HybridCachePolicy::WriteOnInsertion)
+            .memory(options.memory_bytes)
+            .with_shards(1)
+            .with_hash_builder(BuildHasherDefault::<DefaultHasher>::default())
+            .with_weighter(|key: &Vec<u8>, data: &Bytes| key.len() + data.len())
+            .storage()
+            .with_io_engine_config(PsyncIoEngineConfig::new())
+            .with_engine_config(
+                BlockEngineConfig::new(device)
+                    .with_block_size(DISK_REGION_BYTES)
+                    .with_buffer_pool_size(2 * DISK_REGION_BYTES)
+                    .with_indexer_shards(4)
+                    .with_clean_block_threshold(1)
+                    .with_flushers(1)
+                    .with_reclaimers(1)
+                    .with_recover_concurrency(1),
+            )
+            .build()
             .await
-            .map_err(|e| vortex_err!("Cannot close Vortex tiered cache: {e}"))
+            .map_err(|e| vortex_err!("Cannot start Vortex tiered cache: {e}"))?;
+        Ok(Self {
+            blocks,
+            in_flight: SingleFlight::new(),
+            remote_bytes: Semaphore::new(options.in_flight_bytes),
+            remote_requests: Semaphore::new(options.concurrency.get()),
+            options,
+            runtime: Handle::current(),
+            directory_lock: Some(lock),
+        })
+    }
+
+    /// Finish pending writes before closing this cache.
+    /// Cancelling this wait leaves the directory locked until the flush completes.
+    pub async fn close(mut self) -> VortexResult<()> {
+        self.start_close()
+            .ok_or_else(|| vortex_err!("Vortex cache is already closing"))?
+            .await
+            .map_err(|e| vortex_err!("Vortex cache shutdown task failed: {e}"))?
+    }
+
+    fn start_close(&mut self) -> Option<JoinHandle<VortexResult<()>>> {
+        let lock = self.directory_lock.take()?;
+        let blocks = self.blocks.clone();
+        // Foyer's implicit close spawns a background flush. Own that shutdown and the lock in
+        // the same task so only a completed flush can hand ownership to the next cache.
+        Some(self.runtime.spawn(async move {
+            let _lock = lock;
+            let result = blocks
+                .close()
+                .await
+                .map_err(|e| vortex_err!("Cannot close Vortex tiered cache: {e}"));
+            if let Err(error) = &result {
+                tracing::error!(%error, "Vortex tiered cache shutdown failed");
+            }
+            result
+        }))
     }
 
     /// Attach a range source whose version is already authorized and pinned by the caller.
@@ -233,6 +273,12 @@ impl TieredReadCache {
             source,
             verify,
         })
+    }
+}
+
+impl Drop for TieredReadCache {
+    fn drop(&mut self) {
+        drop(self.start_close());
     }
 }
 

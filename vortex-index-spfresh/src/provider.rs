@@ -128,8 +128,9 @@ impl SpFreshProvider {
 
     /// Share the node's block cache across remote postings in one access scope.
     ///
-    /// Use a provider per read authorization. The caller binds each external source
-    /// to its authorized immutable version for the lifetime of the query.
+    /// Use a provider per read authorization. Open and search check that scope even
+    /// when the router can answer from heads alone. The caller binds each external
+    /// source to its authorized immutable version for the lifetime of the query.
     #[cfg(feature = "tiered-cache")]
     pub fn with_posting_cache(
         mut self,
@@ -206,6 +207,13 @@ impl IndexProvider for SpFreshProvider {
         } else {
             None
         };
+        #[cfg(feature = "tiered-cache")]
+        let read_scope = external
+            .as_ref()
+            .and(self.posting_cache.as_ref())
+            .map(|(_, scope)| scope.clone());
+        #[cfg(feature = "tiered-cache")]
+        authorize_scope(read_scope.as_ref()).await?;
         validate_inventory(metadata, self.limits, external.is_some())?;
         let materialized = metadata
             .artifacts
@@ -275,6 +283,8 @@ impl IndexProvider for SpFreshProvider {
         };
         let dimension = NonZeroUsize::new(bundle.dimension as usize)
             .ok_or_else(|| vortex_err!("Zero SPFresh dimension"))?;
+        #[cfg(feature = "tiered-cache")]
+        authorize_scope(read_scope.as_ref()).await?;
         Ok(Arc::new(SpFreshIndex {
             backend,
             _lease: lease,
@@ -282,6 +292,8 @@ impl IndexProvider for SpFreshProvider {
             bundle,
             rows,
             limits: self.limits,
+            #[cfg(feature = "tiered-cache")]
+            read_scope,
             spec: VectorSpec {
                 dimension,
                 metric: DistanceMetric::SquaredL2,
@@ -357,7 +369,17 @@ struct SpFreshIndex {
     bundle: SpFreshBundle,
     rows: Vec<RowAddress>,
     limits: SpFreshLimits,
+    #[cfg(feature = "tiered-cache")]
+    read_scope: Option<TieredReadScope>,
     spec: VectorSpec,
+}
+
+#[cfg(feature = "tiered-cache")]
+async fn authorize_scope(scope: Option<&TieredReadScope>) -> VortexResult<()> {
+    if let Some(scope) = scope {
+        scope.authorize().await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -441,6 +463,8 @@ impl SpFreshIndex {
         options: QueryOptions,
         filter: &RowFilter,
     ) -> VortexResult<Vec<Vec<SearchHit>>> {
+        #[cfg(feature = "tiered-cache")]
+        authorize_scope(self.read_scope.as_ref()).await?;
         let raw = match &self.backend {
             SearchBackend::Raw(raw) => raw,
             SearchBackend::RaBitQ { heads, index } => {
@@ -487,43 +511,47 @@ impl SpFreshIndex {
         {
             return Ok(vec![Vec::new(); queries.len() / self.spec.dimension.get()]);
         }
-        raw.search_filtered(
-            queries,
-            k,
-            options.max_check,
-            options.internal_results,
-            options.search_pages,
-            allowed.as_deref(),
-        )
-        .await?
-        .into_iter()
-        .map(|hits| {
-            let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
-            for (id, distance) in hits {
-                let row = self
-                    .rows
-                    .get(id as usize)
-                    .ok_or_else(|| vortex_err!("SPFresh ID outside mapping"))?;
-                if !filter.includes(*row) {
-                    vortex_bail!("SPFresh returned a row outside the filter");
+        let results = raw
+            .search_filtered(
+                queries,
+                k,
+                options.max_check,
+                options.internal_results,
+                options.search_pages,
+                allowed.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|hits| {
+                let mut unique: BTreeMap<RowAddress, f32> = BTreeMap::new();
+                for (id, distance) in hits {
+                    let row = self
+                        .rows
+                        .get(id as usize)
+                        .ok_or_else(|| vortex_err!("SPFresh ID outside mapping"))?;
+                    if !filter.includes(*row) {
+                        vortex_bail!("SPFresh returned a row outside the filter");
+                    }
+                    unique
+                        .entry(*row)
+                        .and_modify(|best| *best = best.min(distance))
+                        .or_insert(distance);
                 }
-                unique
-                    .entry(*row)
-                    .and_modify(|best| *best = best.min(distance))
-                    .or_insert(distance);
-            }
-            let mut hits = unique
-                .into_iter()
-                .map(|(row, distance)| SearchHit { row, distance })
-                .collect::<Vec<_>>();
-            hits.sort_unstable_by(|left, right| {
-                left.distance
-                    .total_cmp(&right.distance)
-                    .then(left.row.cmp(&right.row))
-            });
-            Ok(hits)
-        })
-        .collect()
+                let mut hits = unique
+                    .into_iter()
+                    .map(|(row, distance)| SearchHit { row, distance })
+                    .collect::<Vec<_>>();
+                hits.sort_unstable_by(|left, right| {
+                    left.distance
+                        .total_cmp(&right.distance)
+                        .then(left.row.cmp(&right.row))
+                });
+                Ok(hits)
+            })
+            .collect::<VortexResult<_>>()?;
+        #[cfg(feature = "tiered-cache")]
+        authorize_scope(self.read_scope.as_ref()).await?;
+        Ok(results)
     }
 }
 
