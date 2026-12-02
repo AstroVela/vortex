@@ -83,6 +83,7 @@ impl ObjectStoreReadAt {
     /// Supply the canonical URL of this store and object path from the same read view.
     /// URI-keyed Vortex caches then distinguish buckets, endpoints and object versions.
     /// The reader retains the executor adapter. The caller keeps its runtime running.
+    /// Use a fixed Tokio handle when reads can be invoked outside its current runtime context.
     pub fn with_version(
         mut self,
         mut object_url: url::Url,
@@ -182,7 +183,7 @@ impl VortexReadAt for ObjectStoreReadAt {
                         vortex_ensure!(end <= *size, "Read exceeds sealed object length");
                     }
                     let mut buffer = allocator.allocate(length, alignment)?;
-                    if length == 0 {
+                    if length == 0 && version.is_some() {
                         return Ok(BufferHandle::new_host(buffer.freeze()));
                     }
 
@@ -346,6 +347,8 @@ mod tests {
         drop(executor);
         let empty = pinned.read_at(0, 0, Alignment::none()).await?;
         assert_eq!(empty.len(), 0);
+        let unbound = ObjectStoreReadAt::new(Arc::clone(&store), path.clone(), handle.clone());
+        assert!(unbound.read_at(0, 0, Alignment::none()).await.is_err());
         assert!(pinned.read_at(3, 2, Alignment::new(1)).await.is_err());
         assert!(
             pinned
