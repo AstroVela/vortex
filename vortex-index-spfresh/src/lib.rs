@@ -12,13 +12,14 @@ pub const SPFRESH_REVISION: &str = "5893eb61ee3b18610b6b00f1939be7dae1af8904";
 pub mod rabitq;
 
 mod bundle;
+mod posting_manifest;
 pub use bundle::SpFreshBundle;
 pub use bundle::import_bundle;
 
 /// Registry identifier for this backend, not the SPFresh source revision.
 pub const SPFRESH_ID: &str = "spfresh.static";
-/// Legacy unquantized bundle version; the row mapping format remains version 1.
-pub const SPFRESH_FORMAT_VERSION: u32 = 1;
+/// Raw Float32 bundle with sealed posting routing and integrity pages.
+pub const SPFRESH_FORMAT_VERSION: u32 = 3;
 /// Static bundle version with a RaBitQ sidecar and lazy original-vector reranking.
 pub const SPFRESH_RABITQ_FORMAT_VERSION: u32 = 2;
 
@@ -36,7 +37,6 @@ mod ffi;
 mod postings;
 #[cfg(feature = "native")]
 mod provider;
-#[cfg(feature = "native")]
 mod validate;
 #[cfg(feature = "native")]
 pub use provider::SpFreshLimits;

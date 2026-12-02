@@ -18,6 +18,9 @@ use crate::SPFRESH_FORMAT_VERSION;
 use crate::SPFRESH_ID;
 use crate::SPFRESH_RABITQ_FORMAT_VERSION;
 use crate::SPFRESH_REVISION;
+use crate::posting_manifest;
+use crate::posting_manifest::HASHES;
+use crate::posting_manifest::ROUTING;
 use crate::rabitq::RaBitQBuildOptions;
 
 pub(crate) const DESCRIPTOR: &str = "spfresh/bundle.json";
@@ -121,6 +124,14 @@ pub(crate) fn validate_rows(
     Ok(())
 }
 
+pub(crate) enum ImportEncoding {
+    Raw {
+        routing: Option<Vec<u8>>,
+    },
+    #[cfg(feature = "native")]
+    RaBitQ(RaBitQBuildOptions),
+}
+
 /// Import closed native files and persist a dense native-ID-to-row mapping.
 ///
 /// `source` must be an absolute, symlink-free directory containing the six named
@@ -140,7 +151,16 @@ pub async fn import_bundle(
     bundle: SpFreshBundle,
     rows: &[RowAddress],
 ) -> VortexResult<IndexMetadata> {
-    import_bundle_impl(metadata, store, source, bundle, rows, None).await
+    import_bundle_impl(
+        metadata,
+        store,
+        source,
+        bundle,
+        rows,
+        ImportEncoding::Raw { routing: None },
+        u64::MAX,
+    )
+    .await
 }
 
 pub(crate) async fn import_bundle_impl(
@@ -149,8 +169,14 @@ pub(crate) async fn import_bundle_impl(
     source: &Path,
     bundle: SpFreshBundle,
     rows: &[RowAddress],
-    rabitq: Option<RaBitQBuildOptions>,
+    encoding: ImportEncoding,
+    remaining_native_bytes: u64,
 ) -> VortexResult<IndexMetadata> {
+    let rabitq = match &encoding {
+        ImportEncoding::Raw { .. } => None,
+        #[cfg(feature = "native")]
+        ImportEncoding::RaBitQ(options) => Some(*options),
+    };
     if metadata.backend_version
         != if rabitq.is_some() {
             SPFRESH_RABITQ_FORMAT_VERSION
@@ -201,10 +227,35 @@ pub(crate) async fn import_bundle_impl(
             .artifacts
             .push(local.import_file(&format!("spfresh/native/{name}"), &source.join(name))?);
     }
-    if rabitq.is_some() {
-        metadata
-            .artifacts
-            .push(local.import_file("spfresh/rabitq.bin", &source.join("rabitq.bin"))?);
+    match encoding {
+        ImportEncoding::Raw { routing } => {
+            let posting = metadata
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.path == "spfresh/native/postings.bin")
+                .ok_or_else(|| vortex_err!("Missing native posting artifact"))?;
+            let limit = posting_manifest::routing_budget(posting.size, remaining_native_bytes)?;
+            let routing = match routing {
+                Some(routing) => routing,
+                None => crate::validate::routing(source, bundle, limit)?,
+            };
+            if routing.len() as u64 > limit {
+                vortex_bail!("SPFresh routing exceeds native artifact byte limit");
+            }
+            let hashes = posting_manifest::seal(&source.join("postings.bin"), posting, &routing)?;
+            metadata
+                .artifacts
+                .push(store.write(ROUTING, Bytes::from(routing)).await?);
+            metadata
+                .artifacts
+                .push(store.write(HASHES, Bytes::from(hashes)).await?);
+        }
+        #[cfg(feature = "native")]
+        ImportEncoding::RaBitQ(_) => {
+            metadata
+                .artifacts
+                .push(local.import_file("spfresh/rabitq.bin", &source.join("rabitq.bin"))?);
+        }
     }
     metadata
         .artifacts

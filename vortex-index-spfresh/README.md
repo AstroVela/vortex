@@ -49,10 +49,10 @@ checked by Cargo. CMake/system dependencies are not hermetically vendored.
 
 ## Frozen Bundle Contract
 
-Backend ID: `spfresh.static`. Backend format version: `1`.
+The raw Float32 backend uses ID `spfresh.static` and artifact version `3`. Rebuild old raw generations before upgrading readers.
 
-Only unquantized Float32 squared L2, BKT heads, excluded heads, **one** local static
-posting file, no deleted vectors, and no compression, posting rearrangement or
+Only unquantized Float32 squared L2, BKT heads, excluded heads, **one** immutable static
+posting object, no deleted vectors, and no compression, posting rearrangement or
 delta encoding are supported. Native IDs must be dense from zero. This uses
 SPFresh's static SPANN search path, not its online incremental-update path.
 
@@ -75,13 +75,22 @@ original native ID order and frozen source snapshot. Native binaries do not
 reliably encode all of those semantics, so the importer cannot infer them.
 
 All writers must be stopped throughout import. Import copies the six files into
-`spfresh/native/` and writes two additional artifacts:
+`spfresh/native/` and seals the following metadata alongside them.
 
-- `spfresh/bundle.json`: closed, versioned descriptor including the pinned
+- `spfresh/bundle.json` holds a closed, versioned descriptor including the pinned
   revision, Float32/L2 shape, snapshot, field and whole-file coverage binding.
-- `spfresh/rows.bin`: eight-byte `VXSFROW1` magic, little-endian u64 row count,
+- `spfresh/rows.bin` starts with eight-byte `VXSFROW1` magic, little-endian u64 row count,
   then pairs of little-endian u64 file ID and u64 physical offset, in native ID
   order. This is a backend format, not a new Vortex file-format extension.
+
+- `spfresh/native/routing.bin` starts with the native 16-byte posting header and
+  12-byte directory entry per head. Its trailer contains `VXROUTE1`, the posting
+  length (u64), the ordered member IDs (u32), row-owner offsets (u64, rows + 1)
+  and owner head ordinals (u32). Counts come from the checked directory. Integers
+  use little-endian encoding. Replicas keep their placement and first-owner order.
+- `spfresh/posting-pages.sha256` contains `VXSPH001`, the posting length (u64),
+  the SHA-256 of the whole posting, the SHA-256 of the routing file, and one
+  SHA-256 per 4 KiB native page. The final page covers the remaining bytes.
 
 Mapping must be a bijection over **all physical rows** in the covered files.
 Sparse native IDs, nullable/invalid vectors and excluded/deleted source rows
@@ -106,7 +115,7 @@ Serialize `SpFreshBuildOptions` into `IndexBuildRequest.backend_options`. All
 fields are required; unknown fields and versions fail:
 
 ```json
-{"format_version":1,"dimension":8,"head_count":64,"posting_page_limit":12,"replicas":4}
+{"format_version":3,"dimension":8,"head_count":64,"posting_page_limit":12,"replicas":4}
 ```
 
 This version accepts at least 64 covered rows, 32 <= head_count < rows,
@@ -134,8 +143,7 @@ removed on success, ordinary errors and cancellation between scan batches;
 process-crash cleanup belongs to the owner.
 
 The first builder buffers vectors and the row map in memory. Default limits are
-1,000,000 rows, 256 MiB of flattened Float32 input, and 1 GiB of the six native
-output files. Output size is checked after construction, before validation/import.
+1,000,000 rows, 256 MiB of flattened Float32 input, and 1 GiB of native outputs including the sealed routing directory and page hashes. The builder checks output sizes before accepting the generation.
 These are **not** native RSS or temporary-disk quotas; source batch execution,
 head graphs, replica selection, temporary files and metadata need additional
 resources. The builder is not out-of-core. Native build is synchronous, cannot
@@ -155,7 +163,7 @@ vectors or generate ground truth. The destination must be new and absolute.
   "output_dir": "/absolute/path/new-fixture",
   "rows": 1000000,
   "options": {
-    "format_version": 1,
+    "format_version": 3,
     "dimension": 128,
     "head_count": 16384,
     "posting_page_limit": 128,
@@ -180,18 +188,26 @@ be measured separately.
 
 ## Open, Search And Lifetime
 
-Register `SpFreshProvider` explicitly. It requires `IndexStore::as_local_files`
-and an absolute owner-managed scratch directory. Every open materializes exactly
-the eight declared, checksum-verified artifacts. It rejects missing/extra files,
-descriptor/snapshot/coverage mismatches, invalid mappings, malformed dimensions,
-non-finite stored vectors, invalid posting IDs and incomplete native coverage.
-Binary shape checks precede native allocation.
+Register `SpFreshProvider` with an absolute scratch directory and a generation
+store that supports verified local leases. Raw v3 opens the sealed directory and
+owner tables. It checks the descriptor, row map, head files and the binding between
+the posting, routing and page hashes. The builder validates posting IDs, finite
+vectors and full physical coverage while sealing.
+
+For an S3-backed posting, authenticate the catalog's generation descriptor with
+`LocalIndexStore::prepare_open`. Bind its declared posting artifact using
+`LocalIndexOpen::with_external_artifact` and a reader constructed with
+`ObjectStoreReadAt::with_version(canonical_object_url, version_id, posting_size)`.
+The normal provider open copies the nine metadata artifacts into its private lease.
+Each query issues bounded Range GETs with the captured VersionId and checks the
+response version, object size, range, byte count and page hashes before scoring.
+Missing versions and corrupt pages fail the query. A local generation copies all
+ten artifacts and uses the checksum-verified posting descriptor.
 
 The bridge constructs configuration internally. It never reads imported INI
 files, an original source directory, external delete maps, SPDK environment
 variables or dynamically named posting shards. Only fixed files exist in the
-lease. The opened native handle is destroyed before its lease. Deleting the
-source or canonical generation cannot change an already-open reader.
+lease. The opened native handle is destroyed before its lease. A remote read view must retain its captured object version through the last query.
 
 Search supports Approximate with allow/exclude filters bound to exactly the
 indexed snapshot. Exact search and unknown backend options fail explicitly. k is 1..=4096 and is capped to the covered row count. Results are
@@ -209,8 +225,7 @@ Require k <= internal_results <= 4096, internal_results <= max_check <= 1048576,
 and search_pages == the bundle page limit. The builder fixes this page limit
 when writing the directory. Each planned extent must fit the published limit.
 
-At open, the static reader indexes the validated head IDs and posting
-memberships by native row. The first owner of each row has the fewest posting
+The builder indexes the validated head IDs and posting memberships by native row. The first owner of each row has the fewest posting
 pages, with ties broken by head ordinal. This reverse table retains a `size_t`
 offset per row plus a final offset and a 32-bit head ordinal per placement.
 
@@ -229,7 +244,7 @@ existing bounded filter-aware BKT route. Unfiltered searches use BKT.
 The provider limits
 materialized bytes, mapping rows, batch vectors and posting-buffer allocation
 separately. Those are not a total native RSS limit or global disk quota. Each
-handle costs a full artifact copy and retains its own in-memory head index,
+handle retains a copy of its locally materialized artifacts, an in-memory head index,
 row map, and at most one SPANN/BKT search workspace pair after a successful call.
 The posting budget bounds the bytes of one pending query vector. Concurrent
 queries have independent plans and buffers. Head-index and deduplication memory
@@ -248,7 +263,7 @@ the same handle with different routing budgets while a read is pending.
    and returns an owned plan with its head-result heap, deduplication seeds and
    4096-byte-page extents in probe order. The plan retains its originating
    handle through the Rust borrow. TLS retains no borrowed input or data pages.
-2. Rust submits positional reads through `VortexReadAt` on the private file.
+2. Rust submits positional reads through `VortexReadAt` on the pinned posting source.
    It coalesces overlapping and adjacent extents up to 1 MiB, leaves gaps unread,
    and restores probe order with shared slices. Within one query the number
    of outstanding reads is limited by the source concurrency and a cap of 32. The local
@@ -263,8 +278,18 @@ the same handle with different routing budgets while a read is pending.
    plan. An already-dispatched OS read owns its descriptor and buffer until it
    returns. Synchronous C callers use the same prepare and score functions.
 
-Open still materializes and validates the generation and constructs its
-routing tables. Replacing the file path cannot redirect an open descriptor.
+With an external posting, open finishes without issuing a posting GET. Routing,
+owner tables, row mappings and page hashes are still fully resident. The next
+cache milestone adds per-node coalescing of concurrent misses and an NVMe block
+cache under the same version-pinned reader.
+
+To exercise replacement on a versioned MinIO bucket, set
+`VORTEX_TEST_MINIO_ENDPOINT`, `VORTEX_TEST_MINIO_BUCKET`,
+`VORTEX_TEST_MINIO_ACCESS_KEY` and `VORTEX_TEST_MINIO_SECRET_KEY`, and run
+`cargo test -p vortex-index-spfresh --features native minio_replacement -- --ignored`.
+The test writes two versions under a unique key and requires each query to read
+only its selected range. Use an isolated test bucket with lifecycle cleanup.
+
 The earlier mmap implementation's measurements are archived in the
 [posting view benchmark](POSTING_VIEW_BENCHMARK.md).
 
@@ -392,8 +417,7 @@ Native open reuses the loaded posting directory and head ID translation. It
 retains one 32-bit row ID per posting record, including replicas. Each list's
 offset fits in its existing directory entry. Before allocation, the loader
 bounds the total entry count by the posting file size divided by the record
-stride, including when file ranges overlap. One buffer sized for the largest
-posting payload is used during open. During a query, eligibility checks use
+stride, including when file ranges overlap. The raw provider loads member IDs from the sealed routing file. During a query, eligibility checks use
 the borrowed row bitmap and the members of visited heads.
 
 Static searches retain all valid postings selected by the existing head budget.
@@ -462,11 +486,9 @@ Float32 postings while adding a persisted RaBitQ sidecar. Set metadata
 {"format_version":2,"dimension":1536,"head_count":64,"posting_page_limit":128,"replicas":4,"rabitq":{"seed":42}}
 ```
 
-The provider reads both versions. Existing version-1 bundles and build JSON keep
-their behavior. The common vector API remains squared L2; f16, i8, cosine and
-negative-dot source formats are not added by this change. `import_bundle` remains
-a version-1 importer; use the initial builder to produce a version-2 generation.
-The SQL integration must explicitly allow version 2 before it can consume it.
+`import_bundle` produces raw version 3. The initial builder produces either
+raw version 3 or RaBitQ version 2 according to its configuration. SQL initial
+construction requests the artifact version selected by that builder.
 
 A version-2 generation contains the original eight artifacts plus
 `spfresh/rabitq.bin`. The sidecar stores a global center, a Haar orthogonal
@@ -507,8 +529,9 @@ The probability bound scales by `min(1, epsilon / sqrt(d - 1))`; dimension 1 use
 the deterministic bound. Epsilon must be finite and positive. These are
 per-comparison probabilistic bounds, not a dataset-wide recall guarantee. Tune
 and measure recall before choosing this mode. Explicit
-`"rabitq":{"kind":"deterministic"}` selects the conservative path. Version-1
-indexes reject RaBitQ query options. `search_pages` still must match the bundle.
+`"rabitq":{"kind":"deterministic"}` selects the conservative path for version 2.
+Raw Float32 version 3 accepts the shared search options. `search_pages` must
+match the bundle.
 
 At 1536 dimensions the **code alone** is 192 bytes instead of 6144 bytes for f32.
 Each vector additionally stores three f64 correction values and an 8-byte original

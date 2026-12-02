@@ -109,7 +109,7 @@ index 915205a..0f02ef0 100644
 \ No newline at end of file
 +#endif // _SPTAG_COMMON_DATASET_H_
 diff --git a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
-index 345107a..7dcee86 100644
+index 345107a..63b3520 100644
 --- a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 @@ -83,6 +83,39 @@ namespace SPTAG
@@ -285,13 +285,13 @@ index 345107a..7dcee86 100644
                      }
                      postingListSize[i] = postingSizeLimit;
                  }
-@@ -748,6 +832,165 @@ namespace SPTAG
+@@ -748,6 +832,203 @@ namespace SPTAG
                  return m_listInfos[postingID].listEleCount != 0;
              }
  
 +#ifdef SPTAG_STATIC_ONLY
 +            std::pair<size_t, size_t> LoadPostingMembers(SizeType heads, const uint64_t* headRows,
-+                                                        uint32_t rows, uint32_t postingPages, uint64_t postingBytes)
++                                                        uint32_t rows, uint32_t postingPages, uint64_t postingBytes, uint64_t routingBytes)
 +            {
 +                if (!m_oneContext || m_listInfos.size() != static_cast<size_t>(heads) || m_vectorInfoSize <= 0 ||
 +                    m_enableDataCompression || m_enableDeltaEncoding || m_enablePostingListRearrange) {
@@ -322,6 +322,44 @@ index 345107a..7dcee86 100644
 +
 +                if (rows > static_cast<uint64_t>(heads) + count) {
 +                    throw std::runtime_error("Incomplete static SPFresh posting coverage");
++                }
++                if (routingBytes) {
++                    // The directory prefix has already been parsed by LoadingHeadInfo.
++                    uint64_t pos = 16 + 12 * static_cast<uint64_t>(heads);
++                    const uint64_t ownerCount = count + static_cast<uint64_t>(heads);
++                    const uint64_t expected = pos + 16 + count * 4 + (uint64_t(rows) + 1) * 8 + ownerCount * 4;
++                    if (routingBytes != expected) throw std::runtime_error("Invalid sealed SPFresh routing length");
++                    auto read = [&](void* dest, uint64_t len) {
++                        if (len && m_indexFiles[0]->ReadBinary(len, static_cast<char*>(dest), pos) != len) {
++                            throw std::runtime_error("Short sealed SPFresh routing read");
++                        }
++                        pos += len;
++                    };
++                    char magic[8];
++                    uint64_t objectBytes;
++                    read(magic, sizeof(magic));
++                    read(&objectBytes, sizeof(objectBytes));
++                    if (std::memcmp(magic, "VXROUTE1", sizeof(magic)) || objectBytes != postingBytes) {
++                        throw std::runtime_error("Sealed routing does not match posting object");
++                    }
++                    static_assert(sizeof(SizeType) == 4 && sizeof(size_t) == 8);
++                    m_postingMembers.resize(static_cast<size_t>(count));
++                    m_rowOwnerOffsets.resize(size_t(rows) + 1);
++                    m_rowOwners.resize(static_cast<size_t>(ownerCount));
++                    read(m_postingMembers.data(), count * 4);
++                    read(m_rowOwnerOffsets.data(), (uint64_t(rows) + 1) * 8);
++                    read(m_rowOwners.data(), ownerCount * 4);
++                    if (m_rowOwnerOffsets.front() != 0 || m_rowOwnerOffsets.back() != ownerCount ||
++                        std::adjacent_find(m_rowOwnerOffsets.begin(), m_rowOwnerOffsets.end(),
++                            [](size_t a, size_t b) { return a >= b; }) != m_rowOwnerOffsets.end() ||
++                        std::any_of(m_postingMembers.begin(), m_postingMembers.end(),
++                            [&](SizeType row) { return row < 0 || static_cast<uint32_t>(row) >= rows; }) ||
++                        std::any_of(m_rowOwners.begin(), m_rowOwners.end(),
++                            [&](SizeType head) { return head < 0 || head >= heads; })) {
++                        throw std::runtime_error("Invalid sealed SPFresh routing indices");
++                    }
++                    return {m_postingMembers.capacity() * sizeof(SizeType),
++                            m_rowOwnerOffsets.capacity() * sizeof(size_t) + m_rowOwners.capacity() * sizeof(SizeType)};
 +                }
 +                m_postingMembers.resize(static_cast<size_t>(count));
 +                std::vector<size_t> nextOwner(rows, 0);
@@ -451,7 +489,7 @@ index 345107a..7dcee86 100644
          private:
              struct ListInfo
              {
-@@ -760,6 +1003,10 @@ namespace SPTAG
+@@ -760,6 +1041,10 @@ namespace SPTAG
                  std::uint64_t listOffset = 0;
  
                  std::uint16_t pageOffset = 0;
@@ -462,7 +500,7 @@ index 345107a..7dcee86 100644
              };
  
              int LoadingHeadInfo(const std::string& p_file, int p_postingPageLimit, std::vector<ListInfo>& m_listInfos)
-@@ -835,7 +1082,10 @@ namespace SPTAG
+@@ -835,7 +1120,10 @@ namespace SPTAG
                          LOG(Helper::LogLevel::LL_Error, "Failed to read head info file!\n");
                          throw std::runtime_error("Failed read file in LoadingHeadInfo");
                      }
@@ -474,7 +512,7 @@ index 345107a..7dcee86 100644
                      if (!m_enableDataCompression)
                      {
                          listInfo->listTotalBytes = listInfo->listEleCount * m_vectorInfoSize;
-@@ -1315,6 +1565,12 @@ namespace SPTAG
+@@ -1315,6 +1603,12 @@ namespace SPTAG
              std::string m_extraFullGraphFile;
  
              std::vector<ListInfo> m_listInfos;
@@ -598,14 +636,15 @@ index 2f056ec..c974135 100644
  
              Helper::RequestQueue m_processIocp;
 diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
-index 2f0ca35..7beed9a 100644
+index 2f0ca35..3b8e931 100644
 --- a/AnnService/inc/Core/SPANN/Index.h
 +++ b/AnnService/inc/Core/SPANN/Index.h
-@@ -124,7 +124,21 @@ namespace SPTAG
+@@ -124,7 +124,22 @@ namespace SPTAG
  
              ErrorCode BuildIndex(const void* p_data, SizeType p_vectorNum, DimensionType p_dimension, bool p_normalized = false, bool p_shareOwnership = false);
              ErrorCode BuildIndex(bool p_normalized = false);
 +#ifdef SPTAG_STATIC_ONLY
++            std::pair<size_t, size_t> LoadPostingMembers(uint32_t rows, uint64_t postingBytes, uint64_t routingBytes);
 +            void ScorePostingRecords(COMMON::QueryResultSet<T>& heap, PostingVisitedRows& deduper,
 +                                     const uint8_t* records, uint32_t count, const uint8_t* allowed,
 +                                     uint32_t rows, SearchStats* stats) const;
@@ -1127,7 +1166,7 @@ index e1ef2cf..ee338eb 100644
                  LOG(Helper::LogLevel::LL_Info, "Using AVX512 InstructionSet!\n");
              else if (HW_AVX2)
 diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-index 76f835a..c01e804 100644
+index 76f835a..aa46e3e 100644
 --- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
 +++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
 @@ -2,9 +2,19 @@
@@ -1216,7 +1255,7 @@ index 76f835a..c01e804 100644
  
              return ErrorCode::Success;
          }
-@@ -312,56 +334,237 @@ namespace SPTAG
+@@ -312,56 +334,243 @@ namespace SPTAG
  
  #pragma region K-NN search
  
@@ -1242,12 +1281,18 @@ index 76f835a..c01e804 100644
 +        template<typename T>
 +        std::pair<size_t, size_t> Index<T>::LoadPostingMembers(uint32_t rows, uint64_t postingBytes)
 +        {
++            return LoadPostingMembers(rows, postingBytes, 0);
++        }
++
++        template<typename T>
++        std::pair<size_t, size_t> Index<T>::LoadPostingMembers(uint32_t rows, uint64_t postingBytes, uint64_t routingBytes)
++        {
 +            auto* postings = dynamic_cast<ExtraStaticSearcher<T>*>(m_extraSearcher.get());
 +            if (!postings || !m_vectorTranslateMap) {
 +                throw std::runtime_error("Static SPFresh routing requires excluded heads and a posting reader");
 +            }
 +            return postings->LoadPostingMembers(m_index->GetNumSamples(), m_vectorTranslateMap.get(), rows,
-+                                                m_options.m_searchPostingPageLimit, postingBytes);
++                                                m_options.m_searchPostingPageLimit, postingBytes, routingBytes);
 +        }
 +#endif
 +
@@ -1476,7 +1521,7 @@ index 76f835a..c01e804 100644
              }
  
              if (p_query.WithMeta() && nullptr != m_pMetadata)
-@@ -845,6 +1048,7 @@ namespace SPTAG
+@@ -845,6 +1054,7 @@ namespace SPTAG
                  m_index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
                  m_index->UpdateIndex();
  
@@ -1484,7 +1529,7 @@ index 76f835a..c01e804 100644
                  if (m_options.m_useKV)
                  {
                      if (m_options.m_inPlace) {
-@@ -863,7 +1067,9 @@ namespace SPTAG
+@@ -863,7 +1073,9 @@ namespace SPTAG
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_spdkMappingPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold, true, m_options.m_spdkBatchSize));
                      }  
                  }
@@ -1495,7 +1540,7 @@ index 76f835a..c01e804 100644
                      if (m_pQuantizer) {
                          m_extraSearcher.reset(new ExtraStaticSearcher<std::uint8_t>());
                      }
-@@ -1134,5 +1340,3 @@ template class SPTAG::SPANN::Index<Type>; \
+@@ -1134,5 +1346,3 @@ template class SPTAG::SPANN::Index<Type>; \
  
  #include "inc/Core/DefinitionList.h"
  #undef DefineVectorValueType

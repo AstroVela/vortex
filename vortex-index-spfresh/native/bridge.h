@@ -26,6 +26,9 @@ int vortex_spfresh_open(const char *root,
                         uint32_t posting_pages,
                         void **handle,
                         char *error);
+// Open sealed directory and routing tables. Payloads are supplied to score by the caller.
+int vortex_spfresh_open_routed(const char *root, uint32_t dimension, uint32_t rows, uint32_t pages,
+                               uint64_t posting_bytes, void **output, char *error);
 typedef struct {
     uint64_t offset;
     uint32_t length;

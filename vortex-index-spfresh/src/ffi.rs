@@ -56,6 +56,15 @@ unsafe extern "C" {
         handle: *mut *mut c_void,
         error: *mut c_char,
     ) -> i32;
+    fn vortex_spfresh_open_routed(
+        root: *const c_char,
+        dimension: u32,
+        rows: u32,
+        posting_pages: u32,
+        posting_bytes: u64,
+        handle: *mut *mut c_void,
+        error: *mut c_char,
+    ) -> i32;
     fn vortex_spfresh_prepare(
         handle: *mut c_void,
         query: *const f32,
@@ -194,6 +203,13 @@ impl Native {
     }
 
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
+        Self::open_handle(root, bundle, None)
+    }
+    fn open_handle(
+        root: &Path,
+        bundle: SpFreshBundle,
+        sealed_posting_bytes: Option<u64>,
+    ) -> VortexResult<Self> {
         bundle.validate()?;
         let path = CString::new(root.as_os_str().as_bytes()).map_err(|err| vortex_err!("{err}"))?;
         let mut error = [0u8; 1024];
@@ -201,14 +217,26 @@ impl Native {
         // SAFETY: path and output buffers live across the call. The caller holds
         // a verified lease of the validated native bundle; C++ catches exceptions.
         let code = unsafe {
-            vortex_spfresh_open(
-                path.as_ptr(),
-                bundle.dimension,
-                bundle.rows,
-                bundle.posting_page_limit,
-                &raw mut handle,
-                error.as_mut_ptr().cast(),
-            )
+            if let Some(posting_bytes) = sealed_posting_bytes {
+                vortex_spfresh_open_routed(
+                    path.as_ptr(),
+                    bundle.dimension,
+                    bundle.rows,
+                    bundle.posting_page_limit,
+                    posting_bytes,
+                    &raw mut handle,
+                    error.as_mut_ptr().cast(),
+                )
+            } else {
+                vortex_spfresh_open(
+                    path.as_ptr(),
+                    bundle.dimension,
+                    bundle.rows,
+                    bundle.posting_page_limit,
+                    &raw mut handle,
+                    error.as_mut_ptr().cast(),
+                )
+            }
         };
         result(code, &error)?;
         Ok(Self {
@@ -262,7 +290,30 @@ impl Native {
 }
 
 impl RawIndex {
+    pub(crate) fn open_routed(
+        root: &Path,
+        bundle: SpFreshBundle,
+        postings: Arc<dyn VortexReadAt>,
+        posting_bytes: u64,
+    ) -> VortexResult<Self> {
+        Ok(Self {
+            native: Native::open_handle(root, bundle, Some(posting_bytes))?,
+            postings,
+            posting_bytes,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
+        let posting_bytes = std::fs::metadata(root.join("postings.bin"))?.len();
+        Ok(Self {
+            native: Native::open(root, bundle)?,
+            postings: Self::local_postings(root)?,
+            posting_bytes,
+        })
+    }
+
+    pub(crate) fn local_postings(root: &Path) -> VortexResult<Arc<dyn VortexReadAt>> {
         // A synchronous caller may drive search from the last worker in its own blocking pool.
         // Check the posting length and read its ranges on a dedicated blocking pool.
         // Keep the pool and its weak-handle adapter alive across generations.
@@ -277,13 +328,10 @@ impl RawIndex {
         let (_, io) = IO
             .as_ref()
             .map_err(|e| vortex_err!("SPFresh posting I/O pool: {e}"))?;
-        let path = root.join("postings.bin");
-        let posting_bytes = std::fs::metadata(&path)?.len();
-        Ok(Self {
-            native: Native::open(root, bundle)?,
-            postings: Arc::new(FileReadAt::open(path, io.handle())?),
-            posting_bytes,
-        })
+        Ok(Arc::new(FileReadAt::open(
+            root.join("postings.bin"),
+            io.handle(),
+        )?))
     }
 
     #[cfg(test)]

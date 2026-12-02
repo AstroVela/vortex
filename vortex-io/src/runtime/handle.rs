@@ -34,6 +34,11 @@ impl Handle {
         Self { runtime }
     }
 
+    #[cfg(feature = "object_store")]
+    pub(crate) fn retain_executor(&self) -> Option<Arc<dyn Executor>> {
+        self.runtime.upgrade()
+    }
+
     fn runtime(&self) -> Arc<dyn Executor> {
         self.runtime.upgrade().unwrap_or_else(|| {
             vortex_panic!("Attempted to use a Handle after its runtime was dropped")

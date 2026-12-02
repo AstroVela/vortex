@@ -16,6 +16,7 @@ publish = false
 
 [features]
 default = []
+range-io = ["dep:vortex-io"]
 local-store = [
     "dep:base16ct",
     "dep:parking_lot",

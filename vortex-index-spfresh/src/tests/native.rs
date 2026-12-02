@@ -83,6 +83,7 @@ use crate::ffi::RawIndex;
 use crate::import_bundle;
 
 mod builder;
+mod remote;
 
 const BUDGET: usize = 64 * 1024 * 1024;
 const LIMITS: LocalStoreLimits = LocalStoreLimits {
@@ -389,6 +390,7 @@ fn native_parity_batch_flat_recall_and_multifile_take(materialized: bool) -> Vor
             .await?;
         let mut flat_metadata = metadata.clone();
         flat_metadata.backend = FlatIndex::ID.into();
+        flat_metadata.backend_version = 1;
         flat_metadata.artifacts.clear();
         let flat = FlatIndex::try_new(
             flat_metadata,

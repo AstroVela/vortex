@@ -25,6 +25,7 @@ futures = { workspace = true, features = ["std", "executor"] }
 glob = { workspace = true }
 kanal = { workspace = true }
 object_store = { workspace = true, optional = true, features = ["fs"] }
+url = { workspace = true, optional = true }
 oneshot = { workspace = true }
 parking_lot = { workspace = true }
 pin-project-lite = { workspace = true }
@@ -61,7 +62,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
 [features]
-object_store = ["dep:object_store", "vortex-error/object_store"]
+object_store = ["dep:object_store", "dep:url", "vortex-error/object_store"]
 tokio = ["tokio/fs", "tokio/rt-multi-thread"]
 
 [lints]

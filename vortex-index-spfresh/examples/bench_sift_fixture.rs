@@ -47,6 +47,7 @@ use vortex_index::file::file_version;
 use vortex_index::file::schema_fingerprint;
 use vortex_index::store::LocalIndexStore;
 use vortex_index::store::LocalStoreLimits;
+use vortex_index_spfresh::SPFRESH_FORMAT_VERSION;
 use vortex_index_spfresh::SPFRESH_ID;
 use vortex_index_spfresh::SpFreshBuildLimits;
 use vortex_index_spfresh::SpFreshBuildOptions;
@@ -161,7 +162,7 @@ fn main() -> VortexResult<()> {
         || !(64..=1_000_000).contains(&config.rows)
         || !(1..=4096).contains(&dimension)
         || u64::from(config.rows) * u64::from(dimension) * 4 > INPUT_LIMIT
-        || config.options.format_version != 1
+        || config.options.format_version != SPFRESH_FORMAT_VERSION
         || !(32..config.rows).contains(&config.options.head_count)
         || !(1..=4096).contains(&config.options.posting_page_limit)
         || !(1..=8).contains(&config.options.replicas)
@@ -254,7 +255,7 @@ fn main() -> VortexResult<()> {
                         name: "embedding".into(),
                         generation: "generation-1".into(),
                         backend: SPFRESH_ID.into(),
-                        backend_version: 1,
+                        backend_version: SPFRESH_FORMAT_VERSION,
                         snapshot: snapshot.clone(),
                         fields: vec!["embedding".into()],
                         covered_files: snapshot.files.iter().map(|file| file.id).collect(),
