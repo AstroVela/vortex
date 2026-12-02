@@ -3,12 +3,13 @@
 
 #[cfg(feature = "tiered-cache")]
 use std::io::Read;
-#[cfg(feature = "tiered-cache")]
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "tiered-cache")]
 use std::sync::atomic::AtomicBool;
+#[cfg(feature = "tiered-cache")]
+use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "tiered-cache")]
 use std::sync::atomic::Ordering;
 
@@ -33,6 +34,8 @@ use vortex_array::expr::Expression;
 #[cfg(feature = "tiered-cache")]
 use vortex_array::expr::pack;
 #[cfg(feature = "tiered-cache")]
+use vortex_array::expr::stats::Precision;
+#[cfg(feature = "tiered-cache")]
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -54,6 +57,7 @@ use vortex_index::RowFilter;
 use vortex_index::SearchHit;
 use vortex_index::VectorSearchOptions;
 use vortex_index::store::LocalIndexStore;
+use vortex_io::ReadAuthorization;
 use vortex_io::VortexReadAt;
 use vortex_io::object_store::ObjectStoreReadAt;
 use vortex_io::runtime::BlockingRuntime;
@@ -95,6 +99,18 @@ struct Trace {
 impl VortexReadAt for Trace {
     fn uri(&self) -> Option<&Arc<str>> {
         self.source.uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.source.read_authorization()
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.source.max_read_size()
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        self.source.uses_tiered_cache()
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
@@ -206,14 +222,22 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
     limits.max_range_bytes = limits.block_bytes;
     let cache = Arc::new(TieredReadCache::open(&root.path().join("cache"), limits).await?);
     let allowed = Arc::new(AtomicBool::new(true));
+    let grants = Arc::new(AtomicUsize::new(0));
     let access = TieredReadScope::new("file-fixture".into(), {
         let allowed = Arc::clone(&allowed);
+        let grants = Arc::clone(&grants);
         Arc::new(move || {
             let result = if allowed.load(Ordering::Acquire) {
                 Ok(())
             } else {
                 Err(vortex_err!("Fixture view revoked"))
             };
+            if grants.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            }) == Ok(1)
+            {
+                allowed.store(false, Ordering::Release);
+            }
             futures::future::ready(result).boxed()
         })
     })?;
@@ -225,11 +249,28 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
         .await?;
     let opened = open_cached(&session, Arc::clone(&reader), "file", None, &|opts| opts).await?;
     assert_eq!(opened.row_count(), 128);
+    assert!(matches!(file.data_source()?.row_count(), Precision::Absent));
     assert_eq!(
         file.scan()?.into_array_stream()?.read_all().await?.len(),
         128
     );
-    allowed.store(false, Ordering::Release);
+    // Allow stream startup and the split's first check, then revoke before projection delivery.
+    grants.store(2, Ordering::Release);
+    let mapped = Arc::new(AtomicBool::new(false));
+    let mapped_scan = file
+        .scan()?
+        .with_projection(row_idx().bind(file.dtype())?)
+        .with_row_range(0..1)
+        .map({
+            let mapped = Arc::clone(&mapped);
+            move |rows| {
+                mapped.store(true, Ordering::Release);
+                Ok(rows)
+            }
+        });
+    let denied = mapped_scan.into_array_stream()?.read_all().await;
+    assert!(denied.is_err_and(|e| e.to_string().contains("Fixture view revoked")));
+    assert!(!mapped.load(Ordering::Acquire));
     let reopened = open_cached(&session, reader, "file", None, &|opts| opts).await;
     let scanned = file.scan()?.into_array_stream()?.read_all().await;
     let segment = file.segment_source().request(SegmentId::from(0u32)).await;
@@ -249,6 +290,12 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
             ..ScanRequest::default()
         })
         .await;
+    let empty = file
+        .scan()?
+        .with_row_range(0..0)
+        .into_array_stream()?
+        .read_all()
+        .await;
     assert_eq!(
         [
             reopened.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
@@ -256,8 +303,9 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
             segment.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
             row_indices.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
             rows_only.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            empty.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
         ],
-        [true; 5]
+        [true; 6]
     );
     drop(file);
     drop(opened);
@@ -593,13 +641,34 @@ async fn revoked_view_cannot_return_a_head_only_result() -> VortexResult<()> {
     })?;
     let provider = trial
         .provider()?
-        .with_posting_cache(Arc::clone(&cache), access);
+        .with_posting_cache(Arc::clone(&cache), access.clone());
     let index = trial.open(&provider, &tracer).await?;
+    let direct_source = Arc::new(Trace {
+        source: Arc::new(cache.reader(
+            TieredObject {
+                access,
+                versioned_uri: "s3://fixture/postings.bin?versionId=first".into(),
+                integrity: posting.checksum.clone().into(),
+                size: posting.size,
+            },
+            Arc::clone(&tracer.source),
+            Arc::new(|_, _| {
+                Err(vortex_err!(
+                    "Head-only query unexpectedly fetched posting bytes"
+                ))
+            }),
+        )?),
+        ranges: Mutex::default(),
+    });
+    let direct = trial.open(&trial.provider()?, &direct_source).await?;
     assert_eq!(trial.search(index.as_ref()).await?, expected);
+    assert_eq!(trial.search(direct.as_ref()).await?, expected);
     assert!(tracer.ranges.lock().is_empty());
     allowed.store(false, Ordering::Release);
     let revoked = trial.search(index.as_ref()).await;
     assert!(revoked.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
+    let revoked_direct = trial.search(direct.as_ref()).await;
+    assert!(revoked_direct.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
     let batch = index
         .as_vector()
         .ok_or_else(|| vortex_err!("Missing vector index"))?
@@ -609,6 +678,9 @@ async fn revoked_view_cannot_return_a_head_only_result() -> VortexResult<()> {
     let reopened = trial.open(&provider, &tracer).await;
     assert!(reopened.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
     assert!(tracer.ranges.lock().is_empty());
+    assert!(direct_source.ranges.lock().is_empty());
+    drop(direct);
+    drop(direct_source);
     drop(index);
     drop(provider);
     close_cache(cache).await

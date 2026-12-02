@@ -50,8 +50,10 @@ use vortex_error::vortex_err;
 use crate::CoalesceConfig;
 use crate::ReadAuthorization;
 use crate::VortexReadAt;
+use crate::combine_read_authorization;
 use crate::compat::Compat;
 use crate::read_at::check_concurrency;
+use crate::read_at::read_at_bounded;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -108,12 +110,21 @@ impl TieredReadScope {
     /// Bind a live read authorization to a nonempty cache sharing domain.
     pub fn new(domain: Arc<str>, authorize: Arc<ReadAuthorization>) -> VortexResult<Self> {
         vortex_ensure!(!domain.is_empty(), "Tiered reads require an access domain");
+        let authorize = Arc::new(move || {
+            let authorize = Arc::clone(&authorize);
+            Compat::new(async move { authorize().await }).boxed()
+        });
         Ok(Self { domain, authorize })
     }
 
     /// Check the same live authorization used for the scope's byte reads.
     pub async fn authorize(&self) -> VortexResult<()> {
-        Compat::new(async { (self.authorize)().await }).await
+        (self.authorize)().await
+    }
+
+    /// Clone the live authorization for an upper-level query using this scope.
+    pub fn read_authorization(&self) -> Arc<ReadAuthorization> {
+        Arc::clone(&self.authorize)
     }
 }
 
@@ -141,8 +152,12 @@ impl std::fmt::Debug for TieredReadCache {
 }
 
 impl TieredReadCache {
-    /// Open an exclusively owned private cache directory and recover intact disk entries.
+    /// Open an exclusively owned private Unix cache directory and recover intact disk entries.
     pub async fn open(directory: &Path, options: TieredReadOptions) -> VortexResult<Self> {
+        vortex_ensure!(
+            cfg!(unix),
+            "Private tiered cache storage requires a Unix filesystem"
+        );
         vortex_ensure!(
             options.block_bytes.is_power_of_two()
                 && (4096..=1024 * 1024).contains(&options.block_bytes)
@@ -256,10 +271,11 @@ impl TieredReadCache {
         }))
     }
 
-    /// Attach a range source whose version is already authorized and pinned by the caller.
+    /// Attach an uncached range source whose version is already authorized and pinned by the caller.
     ///
     /// The source must keep that authorization live for each read. The verifier
     /// must check the same block bytes described by the identity's integrity digest.
+    /// Dispatched source futures may finish on the cache's runtime after the caller cancels.
     pub fn reader(
         self: &Arc<Self>,
         object: TieredObject,
@@ -267,9 +283,18 @@ impl TieredReadCache {
         verify: Arc<BlockVerifier>,
     ) -> VortexResult<TieredReadAt> {
         vortex_ensure!(
+            !source.uses_tiered_cache(),
+            "A tiered cache origin must be an uncached range source"
+        );
+        vortex_ensure!(
             !object.versioned_uri.is_empty() && !object.integrity.is_empty(),
             "Tiered reads require an object version and integrity digest"
         );
+        let authorize = combine_read_authorization(
+            Some(object.access.read_authorization()),
+            source.read_authorization(),
+        )
+        .ok_or_else(|| vortex_err!("Tiered read requires an authorization"))?;
         let mut hash = digest::Context::new(&digest::SHA256);
         hash.update(b"vortex-tiered-read-v1");
         for part in [object.access.domain, object.versioned_uri, object.integrity] {
@@ -293,7 +318,7 @@ impl TieredReadCache {
             identity,
             uri: uri.into(),
             size: object.size,
-            authorize: object.access.authorize,
+            authorize,
             source,
             source_slots: Arc::new(Semaphore::new(source_limit)),
             verify,
@@ -402,7 +427,12 @@ impl TieredReadAt {
         let limit = source_limit
             .min(MAX_BATCH_BYTES as u64)
             .min(options.in_flight_bytes as u64)
-            .min(options.max_range_bytes as u64);
+            .min(options.max_range_bytes as u64)
+            .min(
+                self.source
+                    .max_read_size()
+                    .map_or(u64::MAX, |size| size.get() as u64),
+            );
         (limit / options.block_bytes as u64).max(1)
     }
 
@@ -433,21 +463,29 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
+        (self.authorize)().await?;
         let reader = self.clone();
+        // Construct eager source reads on the caller before handing the future to the cache.
+        let read = if self
+            .source
+            .max_read_size()
+            .is_some_and(|cap| length > cap.get())
+        {
+            let source = Arc::clone(&self.source);
+            async move { read_at_bounded(source.as_ref(), offset, length, Alignment::none()).await }
+                .boxed()
+        } else {
+            self.source.read_at(offset, length, Alignment::none())
+        };
         // A source can have I/O that outlives a dropped future (such as a blocking file
         // read). Once dispatched, keep the permits and the pinned reader until it settles.
         let buffer = self
             .cache
             .runtime
             .spawn(async move {
+                let _reader = reader;
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
-                (reader.authorize)().await?;
-                reader
-                    .source
-                    .read_at(offset, length, Alignment::none())
-                    .await?
-                    .try_into_host()?
-                    .await
+                read.await?.try_into_host()?.await
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
@@ -652,15 +690,15 @@ impl VortexReadAt for TieredReadAt {
     }
 
     fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
-        let authorize = Arc::clone(&self.authorize);
-        Some(Arc::new(move || {
-            let authorize = Arc::clone(&authorize);
-            Compat::new(async move { authorize().await }).boxed()
-        }))
+        Some(Arc::clone(&self.authorize))
     }
 
     fn max_read_size(&self) -> Option<NonZeroUsize> {
         NonZeroUsize::new(self.cache.options.max_range_bytes)
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        true
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

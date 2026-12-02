@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -9,6 +10,7 @@ use vortex::array::buffer::BufferHandle;
 use vortex::buffer::Alignment;
 use vortex::error::VortexResult;
 use vortex::io::CoalesceConfig;
+use vortex::io::ReadAuthorization;
 use vortex::io::VortexReadAt;
 
 use crate::stream::VortexCudaStream;
@@ -29,6 +31,18 @@ impl<T: VortexReadAt + Clone> CopyDeviceReadAt<T> {
 impl<T: VortexReadAt + Clone> VortexReadAt for CopyDeviceReadAt<T> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.read.uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.read.read_authorization()
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.read.max_read_size()
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        self.read.uses_tiered_cache()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

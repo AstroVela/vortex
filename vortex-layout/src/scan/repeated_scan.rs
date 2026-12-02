@@ -29,6 +29,7 @@ use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
 use crate::scan::splits::Splits;
 use crate::scan::tasks::TaskContext;
+use crate::scan::tasks::guard_delivery;
 use crate::scan::tasks::split_exec;
 
 /// A projected subset (by indices, range, and filter) of rows from a Vortex data source.
@@ -180,27 +181,13 @@ impl<A: 'static + Send> RepeatedScan<A> {
             mapper: Arc::clone(&self.map_fn),
         });
 
-        let authorize = self.layout_reader.read_authorization();
         for range in ranges {
             let row_mask = self.selection.row_mask(&range);
             if row_mask.mask().all_false() {
                 continue;
             }
 
-            let task = split_exec(Arc::clone(&ctx), row_mask, limit.as_mut())?;
-            let task = match &authorize {
-                Some(authorize) => {
-                    let authorize = Arc::clone(authorize);
-                    Box::pin(async move {
-                        authorize().await?;
-                        let rows = task.await?;
-                        authorize().await?;
-                        Ok(rows)
-                    }) as BoxFuture<'static, VortexResult<Option<A>>>
-                }
-                None => task,
-            };
-            tasks.push(task);
+            tasks.push(split_exec(Arc::clone(&ctx), row_mask, limit.as_mut())?);
             if limit.is_some_and(|l| l == 0) {
                 break;
             }
@@ -227,7 +214,10 @@ impl<A: 'static + Send> RepeatedScan<A> {
             stream.buffer_unordered(concurrency).boxed()
         };
 
-        Ok(stream.filter_map(|chunk| async move { chunk.transpose() }))
+        Ok(guard_delivery(
+            stream.filter_map(|chunk| async move { chunk.transpose() }),
+            self.layout_reader.read_authorization(),
+        ))
     }
 }
 

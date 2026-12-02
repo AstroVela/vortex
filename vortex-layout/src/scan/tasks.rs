@@ -8,11 +8,15 @@ use std::sync::Arc;
 
 use bit_vec::BitVec;
 use futures::FutureExt;
+use futures::Stream;
+use futures::StreamExt;
 use futures::future::BoxFuture;
+use futures::stream::BoxStream;
 use vortex_array::ArrayRef;
 use vortex_array::MaskFuture;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
+use vortex_io::ReadAuthorization;
 use vortex_mask::Mask;
 use vortex_scan::row_mask::RowMask;
 
@@ -20,6 +24,27 @@ use crate::LayoutReader;
 use crate::scan::filter::FilterExpr;
 
 pub type TaskFuture<A> = BoxFuture<'static, VortexResult<A>>;
+
+pub(crate) fn guard_delivery<A: Send + 'static>(
+    stream: impl Stream<Item = VortexResult<A>> + Send + 'static,
+    authorize: Option<Arc<ReadAuthorization>>,
+) -> BoxStream<'static, VortexResult<A>> {
+    let Some(authorize) = authorize else {
+        return stream.boxed();
+    };
+    async_stream::try_stream! {
+        authorize().await?;
+        futures::pin_mut!(stream);
+        while let Some(result) = stream.next().await {
+            let rows = result?;
+            // A split can complete while its output is buffered behind another split.
+            authorize().await?;
+            yield rows;
+        }
+        authorize().await?;
+    }
+    .boxed()
+}
 
 /// Logic for executing a single split reading task.
 /// N.B. read_mask should be evaluated against all_false() before calling this
@@ -137,14 +162,25 @@ pub fn split_exec<A: 'static + Send>(
             .projection_evaluation(&row_range, &ctx.projection, filter_mask.clone())?;
 
     let mapper = Arc::clone(&ctx.mapper);
+    let authorize = ctx.reader.read_authorization();
     let array_fut = async move {
-        let mask = filter_mask.await?;
-        if mask.all_false() {
-            return Ok(None);
+        if let Some(authorize) = &authorize {
+            authorize().await?;
         }
-
-        let array = projection_future.await?;
-        mapper(array).map(Some)
+        let mask = filter_mask.await?;
+        let output = if mask.all_false() {
+            None
+        } else {
+            let array = projection_future.await?;
+            if let Some(authorize) = &authorize {
+                authorize().await?;
+            }
+            Some(mapper(array)?)
+        };
+        if let Some(authorize) = &authorize {
+            authorize().await?;
+        }
+        Ok(output)
     };
 
     Ok(array_fut.boxed())
@@ -162,4 +198,44 @@ pub struct TaskContext<A> {
     pub projection: BoundExpression,
     /// Function that maps into an A.
     pub mapper: Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use futures::executor::block_on;
+    use futures::stream;
+    use vortex_error::vortex_err;
+
+    use super::*;
+
+    #[test]
+    fn revocation_is_checked_between_buffered_results() {
+        block_on(async {
+            let allowed = Arc::new(AtomicBool::new(true));
+            let authorize: Arc<ReadAuthorization> = Arc::new({
+                let allowed = Arc::clone(&allowed);
+                move || {
+                    let allowed = allowed.load(Ordering::Acquire);
+                    async move {
+                        if allowed {
+                            Ok(())
+                        } else {
+                            Err(vortex_err!("Revoked"))
+                        }
+                    }
+                    .boxed()
+                }
+            });
+            let buffered = stream::iter([Ok(1u8), Ok(2)]);
+            let scan = guard_delivery(buffered, Some(authorize));
+            futures::pin_mut!(scan);
+            assert!(matches!(scan.next().await, Some(Ok(1))));
+            allowed.store(false, Ordering::Release);
+            assert!(matches!(scan.next().await, Some(Err(_))));
+            assert!(scan.next().await.is_none());
+        });
+    }
 }

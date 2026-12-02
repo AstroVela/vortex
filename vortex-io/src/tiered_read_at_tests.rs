@@ -54,6 +54,7 @@ struct Origin {
     corrupt: AtomicBool,
     detach: AtomicBool,
     concurrency: usize,
+    read_limit: Option<NonZeroUsize>,
 }
 
 impl Origin {
@@ -62,6 +63,10 @@ impl Origin {
     }
 
     fn with_concurrency(concurrency: usize) -> Arc<Self> {
+        Self::with_limits(concurrency, None)
+    }
+
+    fn with_limits(concurrency: usize, read_limit: Option<NonZeroUsize>) -> Arc<Self> {
         let bytes: Vec<_> = (0..2 * BLOCK + 17)
             .map(|index| u8::try_from(index % 251).expect("bounded byte"))
             .collect();
@@ -74,6 +79,7 @@ impl Origin {
             corrupt: AtomicBool::new(false),
             detach: AtomicBool::new(false),
             concurrency,
+            read_limit,
         })
     }
 
@@ -116,6 +122,9 @@ impl Origin {
 }
 
 impl VortexReadAt for Origin {
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.read_limit
+    }
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
         self.bytes.size()
     }
@@ -130,6 +139,7 @@ impl VortexReadAt for Origin {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        assert!(self.read_limit.is_none_or(|limit| length <= limit.get()));
         let corrupt = self.corrupt.load(Ordering::Acquire);
         let read = self.bytes.read_at(offset, length, alignment);
         let gate = self.gate.lock().take();
@@ -242,6 +252,77 @@ async fn shrinking_disk_capacity_truncates_the_device() -> VortexResult<()> {
         .await?;
     assert_eq!(device.metadata()?.len(), options.disk_bytes as u64);
     Ok(())
+}
+
+#[tokio::test]
+async fn capped_origin_accepts_batches_and_blocks_larger_than_the_cap() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    for (version, cap) in [("obj?v=1", BLOCK), ("obj?v=2", BLOCK / 2)] {
+        let source = Origin::with_limits(2, NonZeroUsize::new(cap));
+        let reader = source.attach(&cache, "fixture", version)?;
+        let data = reader
+            .read_at(0, 2 * BLOCK, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        assert_eq!(data.as_slice(), &source.bytes[..2 * BLOCK]);
+        let mut calls = source.calls.lock().clone();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            (0..2 * BLOCK)
+                .step_by(cap)
+                .map(|offset| (offset as u64, cap))
+                .collect::<Vec<_>>()
+        );
+    }
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn caller_scope_authorizes_cold_reads_and_nested_origins_are_rejected() -> VortexResult<()> {
+    tokio::task_local! { static QUERY: (); }
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let object = TieredObject {
+        access: TieredReadScope::new(
+            "caller".into(),
+            Arc::new(|| {
+                future::ready(
+                    QUERY
+                        .try_with(|()| ())
+                        .map_err(|_| vortex_err!("Caller scope missing")),
+                )
+                .boxed()
+            }),
+        )?,
+        versioned_uri: "fixture?v=1".into(),
+        integrity: "fixture".into(),
+        size: BLOCK as u64,
+    };
+    let reader = cache.reader(
+        object.clone(),
+        Arc::new(ByteBuffer::from(vec![1; BLOCK])),
+        Arc::new(|_, _| Ok(())),
+    )?;
+    let nested = cache.reader(
+        object,
+        Arc::new(Compat::new(reader.clone())),
+        Arc::new(|_, _| Ok(())),
+    );
+    assert!(nested.is_err_and(|error| error.to_string().contains("uncached range source")));
+    QUERY
+        .scope((), reader.read_at(0, 1, Alignment::none()))
+        .await?;
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
 }
 
 #[cfg(unix)]

@@ -135,7 +135,9 @@ mod reader {
     use vortex_buffer::Alignment;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_io::ReadAuthorization;
     use vortex_io::VortexReadAt;
+    use vortex_io::read_at_bounded;
 
     use super::PostingManifest;
 
@@ -145,6 +147,14 @@ mod reader {
     }
 
     impl VortexReadAt for VerifiedPostings {
+        fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+            self.source.read_authorization()
+        }
+
+        fn uses_tiered_cache(&self) -> bool {
+            self.source.uses_tiered_cache()
+        }
+
         fn concurrency(&self) -> usize {
             self.source.concurrency()
         }
@@ -163,8 +173,7 @@ mod reader {
             let manifest = Arc::clone(&self.manifest);
             async move {
                 manifest.check_range(offset, length)?;
-                let bytes = source
-                    .read_at(offset, length, alignment)
+                let bytes = read_at_bounded(source.as_ref(), offset, length, alignment)
                     .await?
                     .try_into_host()?
                     .await?;

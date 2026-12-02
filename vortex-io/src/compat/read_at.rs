@@ -33,6 +33,10 @@ impl<R: VortexReadAt> VortexReadAt for Compat<R> {
         self.inner().max_read_size()
     }
 
+    fn uses_tiered_cache(&self) -> bool {
+        self.inner().uses_tiered_cache()
+    }
+
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         self.inner().coalesce_config()
     }

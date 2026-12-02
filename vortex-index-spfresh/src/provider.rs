@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -27,6 +28,9 @@ use vortex_index::SearchMode;
 use vortex_index::VectorIndex;
 use vortex_index::VectorSearchOptions;
 use vortex_index::VectorSpec;
+use vortex_io::ReadAuthorization;
+#[cfg(feature = "tiered-cache")]
+use vortex_io::combine_read_authorization;
 #[cfg(feature = "tiered-cache")]
 use vortex_io::tiered_read_at::TieredObject;
 #[cfg(feature = "tiered-cache")]
@@ -207,13 +211,18 @@ impl IndexProvider for SpFreshProvider {
         } else {
             None
         };
-        #[cfg(feature = "tiered-cache")]
-        let read_scope = external
+        let read_authorization = external
             .as_ref()
-            .and(self.posting_cache.as_ref())
-            .map(|(_, scope)| scope.clone());
+            .and_then(|source| source.read_authorization());
         #[cfg(feature = "tiered-cache")]
-        authorize_scope(read_scope.as_ref()).await?;
+        let read_authorization = combine_read_authorization(
+            external
+                .as_ref()
+                .and(self.posting_cache.as_ref())
+                .map(|(_, scope)| scope.read_authorization()),
+            read_authorization,
+        );
+        authorize_query(read_authorization.as_ref()).await?;
         validate_inventory(metadata, self.limits, external.is_some())?;
         let materialized = metadata
             .artifacts
@@ -283,8 +292,7 @@ impl IndexProvider for SpFreshProvider {
         };
         let dimension = NonZeroUsize::new(bundle.dimension as usize)
             .ok_or_else(|| vortex_err!("Zero SPFresh dimension"))?;
-        #[cfg(feature = "tiered-cache")]
-        authorize_scope(read_scope.as_ref()).await?;
+        authorize_query(read_authorization.as_ref()).await?;
         Ok(Arc::new(SpFreshIndex {
             backend,
             _lease: lease,
@@ -292,8 +300,7 @@ impl IndexProvider for SpFreshProvider {
             bundle,
             rows,
             limits: self.limits,
-            #[cfg(feature = "tiered-cache")]
-            read_scope,
+            read_authorization,
             spec: VectorSpec {
                 dimension,
                 metric: DistanceMetric::SquaredL2,
@@ -360,7 +367,6 @@ enum SearchBackend {
     },
 }
 
-#[derive(Debug)]
 struct SpFreshIndex {
     // Rust drops fields in declaration order: close native IO before releasing files.
     backend: SearchBackend,
@@ -369,15 +375,21 @@ struct SpFreshIndex {
     bundle: SpFreshBundle,
     rows: Vec<RowAddress>,
     limits: SpFreshLimits,
-    #[cfg(feature = "tiered-cache")]
-    read_scope: Option<TieredReadScope>,
+    read_authorization: Option<Arc<ReadAuthorization>>,
     spec: VectorSpec,
 }
 
-#[cfg(feature = "tiered-cache")]
-async fn authorize_scope(scope: Option<&TieredReadScope>) -> VortexResult<()> {
-    if let Some(scope) = scope {
-        scope.authorize().await?;
+impl fmt::Debug for SpFreshIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpFreshIndex")
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn authorize_query(authorize: Option<&Arc<ReadAuthorization>>) -> VortexResult<()> {
+    if let Some(authorize) = authorize {
+        authorize().await?;
     }
     Ok(())
 }
@@ -463,8 +475,7 @@ impl SpFreshIndex {
         options: QueryOptions,
         filter: &RowFilter,
     ) -> VortexResult<Vec<Vec<SearchHit>>> {
-        #[cfg(feature = "tiered-cache")]
-        authorize_scope(self.read_scope.as_ref()).await?;
+        authorize_query(self.read_authorization.as_ref()).await?;
         let raw = match &self.backend {
             SearchBackend::Raw(raw) => raw,
             SearchBackend::RaBitQ { heads, index } => {
@@ -509,8 +520,7 @@ impl SpFreshIndex {
             .as_ref()
             .is_some_and(|mask| mask.iter().all(|byte| *byte == 0))
         {
-            #[cfg(feature = "tiered-cache")]
-            authorize_scope(self.read_scope.as_ref()).await?;
+            authorize_query(self.read_authorization.as_ref()).await?;
             return Ok(vec![Vec::new(); queries.len() / self.spec.dimension.get()]);
         }
         let results = raw
@@ -551,8 +561,7 @@ impl SpFreshIndex {
                 Ok(hits)
             })
             .collect::<VortexResult<_>>()?;
-        #[cfg(feature = "tiered-cache")]
-        authorize_scope(self.read_scope.as_ref()).await?;
+        authorize_query(self.read_authorization.as_ref()).await?;
         Ok(results)
     }
 }
@@ -606,8 +615,7 @@ impl VectorIndex for SpFreshIndex {
             self.validate_query(query)?;
         }
         if queries.is_empty() {
-            #[cfg(feature = "tiered-cache")]
-            authorize_scope(self.read_scope.as_ref()).await?;
+            authorize_query(self.read_authorization.as_ref()).await?;
             return Ok(Vec::new());
         }
         let flat = queries

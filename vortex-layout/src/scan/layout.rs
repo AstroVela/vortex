@@ -96,7 +96,11 @@ impl DataSource for LayoutReaderDataSource {
     }
 
     fn row_count(&self) -> Precision<u64> {
-        Precision::exact(self.reader.row_count())
+        if self.reader.read_authorization().is_some() {
+            Precision::Absent
+        } else {
+            Precision::exact(self.reader.row_count())
+        }
     }
 
     fn byte_size(&self) -> Precision<u64> {
@@ -314,6 +318,9 @@ impl Partition for LayoutReaderSplit {
     }
 
     fn row_count(&self) -> Precision<u64> {
+        if self.reader.read_authorization().is_some() {
+            return Precision::Absent;
+        }
         let row_count = self.row_range.end - self.row_range.start;
         let row_count = self.selection.row_count(row_count);
         let row_count = self.limit.map_or(row_count, |limit| row_count.min(limit));

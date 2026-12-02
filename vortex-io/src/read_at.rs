@@ -78,6 +78,11 @@ pub trait VortexReadAt: Send + Sync + 'static {
         None
     }
 
+    /// Whether this reader already uses a node tiered cache. Wrappers forward this flag.
+    fn uses_tiered_cache(&self) -> bool {
+        false
+    }
+
     /// Configuration for merging nearby I/O requests into fewer, larger reads.
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
         None
@@ -154,6 +159,26 @@ pub trait VortexReadAt: Send + Sync + 'static {
 /// Checks whether a read view still permits access to its immutable object.
 pub type ReadAuthorization = dyn Fn() -> BoxFuture<'static, VortexResult<()>> + Send + Sync;
 
+/// Require both authorizations when attaching one reader to another.
+pub fn combine_read_authorization(
+    first: Option<Arc<ReadAuthorization>>,
+    second: Option<Arc<ReadAuthorization>>,
+) -> Option<Arc<ReadAuthorization>> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(Arc::new(move || {
+            let first = Arc::clone(&first);
+            let second = Arc::clone(&second);
+            async move {
+                first().await?;
+                second().await
+            }
+            .boxed()
+        })),
+        (Some(one), None) | (None, Some(one)) => Some(one),
+        (None, None) => None,
+    }
+}
+
 /// Read a contiguous logical range while respecting the source's single-call limit.
 pub async fn read_at_bounded(
     reader: &dyn VortexReadAt,
@@ -207,6 +232,10 @@ impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
 
     fn max_read_size(&self) -> Option<NonZeroUsize> {
         self.as_ref().max_read_size()
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        self.as_ref().uses_tiered_cache()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
@@ -418,6 +447,10 @@ impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
 
     fn max_read_size(&self) -> Option<NonZeroUsize> {
         self.read.max_read_size()
+    }
+
+    fn uses_tiered_cache(&self) -> bool {
+        self.read.uses_tiered_cache()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
