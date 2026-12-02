@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::future::poll_fn;
 use std::io;
 use std::sync::Arc;
 
@@ -20,10 +21,13 @@ use vortex_buffer::Alignment;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 
 use crate::CoalesceConfig;
 use crate::VortexReadAt;
+use crate::runtime::Executor;
 use crate::runtime::Handle;
+use crate::runtime::JoinOutcome;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::std_file::read_exact_at;
 
@@ -39,7 +43,13 @@ pub struct ObjectStoreReadAt {
     allocator: HostAllocatorRef,
     concurrency: usize,
     coalesce_config: Option<CoalesceConfig>,
-    version: Option<(String, u64)>,
+    version: Option<PinnedVersion>,
+}
+
+struct PinnedVersion {
+    id: String,
+    size: u64,
+    executor: Arc<dyn Executor>,
 }
 
 impl ObjectStoreReadAt {
@@ -72,6 +82,7 @@ impl ObjectStoreReadAt {
     ///
     /// Supply the canonical URL of this store and object path from the same read view.
     /// URI-keyed Vortex caches then distinguish buckets, endpoints and object versions.
+    /// The reader retains the executor adapter. The caller keeps its runtime running.
     pub fn with_version(
         mut self,
         mut object_url: url::Url,
@@ -90,7 +101,15 @@ impl ObjectStoreReadAt {
             .query_pairs_mut()
             .append_pair("versionId", &version);
         self.uri = Arc::from(object_url.as_str());
-        self.version = Some((version, size));
+        let executor = self
+            .handle
+            .retain_executor()
+            .ok_or_else(|| vortex_err!("Cannot pin an object with a dropped I/O executor"))?;
+        self.version = Some(PinnedVersion {
+            id: version,
+            size,
+            executor,
+        });
         Ok(self)
     }
 
@@ -121,8 +140,8 @@ impl VortexReadAt for ObjectStoreReadAt {
     }
 
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        if let Some((_, size)) = &self.version {
-            return futures::future::ready(Ok(*size)).boxed();
+        if let Some(version) = &self.version {
+            return futures::future::ready(Ok(version.size)).boxed();
         }
         let store = Arc::clone(&self.store);
         let path = self.path.clone();
@@ -146,12 +165,15 @@ impl VortexReadAt for ObjectStoreReadAt {
         let path = self.path.clone();
         let handle = self.handle.clone();
         let allocator = Arc::clone(&self.allocator);
-        let version = self.version.clone();
+        let version = self
+            .version
+            .as_ref()
+            .map(|version| (version.id.clone(), version.size));
 
         // Requires to deal with borrowed lifetimes
         let io_handle = handle.clone();
 
-        handle
+        let task = handle
                 .spawn_io(async move {
                     let end = offset.checked_add(u64::try_from(length)?)
                         .ok_or_else(|| vortex_error::vortex_err!("Object range overflow"))?;
@@ -226,7 +248,23 @@ impl VortexReadAt for ObjectStoreReadAt {
                     };
 
                     Ok(BufferHandle::new_host(buffer.freeze()))
-                })
+                });
+        let Some(version) = &self.version else {
+            return task.boxed();
+        };
+        let executor = Arc::clone(&version.executor);
+        async move {
+            // Hold the adapter across a returned future without making the spawned task own it.
+            let _executor = executor;
+            let mut task = task;
+            match poll_fn(|cx| task.poll_join(cx)).await {
+                JoinOutcome::Completed(result) => result,
+                JoinOutcome::Panicked(panic) => std::panic::resume_unwind(panic),
+                JoinOutcome::Aborted => {
+                    Err(vortex_err!("Runtime stopped while reading a pinned object"))
+                }
+            }
+        }
         .boxed()
     }
 }
@@ -305,6 +343,9 @@ mod tests {
         let pinned = open("first")?;
         assert_ne!(pinned.uri(), open("second")?.uri());
         assert_eq!(pinned.size().await?, 4);
+        drop(executor);
+        let empty = pinned.read_at(0, 0, Alignment::none()).await?;
+        assert_eq!(empty.len(), 0);
         assert!(pinned.read_at(3, 2, Alignment::new(1)).await.is_err());
         assert!(
             pinned
@@ -313,6 +354,27 @@ mod tests {
                 .is_err()
         );
         assert!(pinned.read_at(0, 4, Alignment::new(1)).await.is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn pinned_reader_reports_a_shutdown_tokio_runtime() -> anyhow::Result<()> {
+        use crate::runtime::BlockingRuntime;
+        use crate::runtime::tokio::TokioRuntime;
+
+        let tokio = tokio::runtime::Builder::new_current_thread().build()?;
+        let adapter = TokioRuntime::from(tokio.handle());
+        let reader = ObjectStoreReadAt::new(
+            Arc::new(InMemory::new()),
+            ObjectPath::from("object.bin"),
+            adapter.handle(),
+        )
+        .with_version("s3://bucket/object.bin".parse()?, "first".to_owned(), 4)?;
+        drop(adapter);
+        drop(tokio);
+        let result = futures::executor::block_on(reader.read_at(0, 1, Alignment::none()));
+        assert!(result.is_err_and(|e| e.to_string().contains("Runtime stopped")));
         Ok(())
     }
 

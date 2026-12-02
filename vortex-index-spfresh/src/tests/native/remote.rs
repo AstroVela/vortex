@@ -20,6 +20,7 @@ use vortex_index::IndexStore;
 use vortex_index::store::LocalIndexStore;
 use vortex_io::VortexReadAt;
 use vortex_io::object_store::ObjectStoreReadAt;
+use vortex_io::runtime::BlockingRuntime;
 use vortex_io::runtime::tokio::TokioRuntime;
 
 use super::LIMITS;
@@ -103,13 +104,15 @@ async fn query_versions(s3: Option<(Arc<dyn ObjectStore>, String)>) -> VortexRes
                 .version
                 .ok_or_else(|| vortex_err!("No replacement VersionId"))?;
             assert_ne!(first, second);
-            let reader = |version| {
-                let object_url = format!("{namespace}/{key}")
-                    .parse()
-                    .map_err(|err| vortex_err!("Fixture object URL: {err}"))?;
-                ObjectStoreReadAt::new(Arc::clone(&s3), key.clone(), TokioRuntime::current())
-                    .with_version(object_url, version, object.size)
-            };
+            let reader =
+                |version| {
+                    let object_url = format!("{namespace}/{key}")
+                        .parse()
+                        .map_err(|err| vortex_err!("Fixture object URL: {err}"))?;
+                    let adapter = TokioRuntime::from(tokio::runtime::Handle::current());
+                    ObjectStoreReadAt::new(Arc::clone(&s3), key.clone(), adapter.handle())
+                        .with_version(object_url, version, object.size)
+                };
             (Arc::new(reader(first)?), Arc::new(reader(second)?))
         } else {
             (
