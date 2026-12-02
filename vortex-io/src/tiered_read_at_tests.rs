@@ -40,6 +40,7 @@ struct Origin {
     gate: Mutex<Option<oneshot::Receiver<()>>>,
     entered: Arc<Notify>,
     authorized: Arc<AtomicBool>,
+    corrupt: AtomicBool,
 }
 
 impl Origin {
@@ -53,6 +54,7 @@ impl Origin {
             gate: Mutex::default(),
             entered: Arc::new(Notify::new()),
             authorized: Arc::new(AtomicBool::new(true)),
+            corrupt: AtomicBool::new(false),
         })
     }
 
@@ -74,7 +76,7 @@ impl Origin {
                         } else {
                             Err(vortex_err!("Fixture read view revoked"))
                         };
-                        futures::future::ready(result).boxed()
+                        future::ready(result).boxed()
                     }),
                 )?,
                 versioned_uri: version.into(),
@@ -109,6 +111,7 @@ impl VortexReadAt for Origin {
         length: usize,
         alignment: Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        let corrupt = self.corrupt.load(Ordering::Acquire);
         let read = self.bytes.read_at(offset, length, alignment);
         let gate = self.gate.lock().take();
         self.calls.lock().push((offset, length));
@@ -118,7 +121,15 @@ impl VortexReadAt for Origin {
                 started.notify_one();
                 gate.await.map_err(|_| vortex_err!("Test origin closed"))?;
             }
-            read.await
+            let buffer = read.await?;
+            if corrupt && offset < BLOCK as u64 && offset + length as u64 > BLOCK as u64 {
+                let mut bytes = buffer.try_into_host()?.await?.as_slice().to_vec();
+                bytes[usize::try_from(BLOCK as u64 - offset)?] ^= 1;
+                return Ok(BufferHandle::new_host(
+                    ByteBuffer::from(bytes).aligned(alignment),
+                ));
+            }
+            Ok(buffer)
         }
         .boxed()
     }
@@ -146,10 +157,7 @@ async fn warm_disk_recovers_aligned_ranges_and_isolates_versions_and_scopes() ->
     assert_eq!(check(first.clone()).await?.as_slice(), expected);
     let mut reads = source.calls.lock().clone();
     reads.sort_unstable();
-    assert_eq!(
-        reads,
-        [(0, BLOCK), (BLOCK as u64, BLOCK), ((2 * BLOCK) as u64, 17)]
-    );
+    assert_eq!(reads, [(0, 2 * BLOCK), ((2 * BLOCK) as u64, 17)]);
     drop(first);
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding cached reader"))?
@@ -159,18 +167,18 @@ async fn warm_disk_recovers_aligned_ranges_and_isolates_versions_and_scopes() ->
     let reopened = Arc::new(TieredReadCache::open(dir.path(), options).await?);
     let first = source.attach(&reopened, "tenant-one", "obj?v=1")?;
     assert_eq!(check(first.clone()).await?.as_slice(), expected);
-    assert_eq!(source.calls.lock().len(), 3);
+    assert_eq!(source.calls.lock().len(), 2);
     source.authorized.store(false, Ordering::Release);
     let blocked = check(first.clone()).await;
     assert!(blocked.is_err_and(|error| error.to_string().contains("read view revoked")));
-    assert_eq!(source.calls.lock().len(), 3);
+    assert_eq!(source.calls.lock().len(), 2);
     source.authorized.store(true, Ordering::Release);
     for (scope, version) in [("tenant-two", "obj?v=1"), ("tenant-one", "obj?v=2")] {
         let other = source.attach(&reopened, scope, version)?;
         assert_ne!(first.uri(), other.uri());
         other.read_at(0, 1, Alignment::none()).await?;
     }
-    assert_eq!(source.calls.lock().len(), 5);
+    assert_eq!(source.calls.lock().len(), 4);
     assert!(first.read_at(u64::MAX, 2, Alignment::none()).await.is_err());
     assert!(
         first
@@ -180,6 +188,102 @@ async fn warm_disk_recovers_aligned_ranges_and_isolates_versions_and_scopes() ->
     );
     drop(first);
     Arc::into_inner(reopened)
+        .ok_or_else(|| vortex_err!("Outstanding cached reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn cached_blocks_split_origin_ranges() -> VortexResult<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::new();
+    let size = source.bytes.len();
+    for (version, warm, expected) in [
+        ("obj?v=1", 1, vec![(0, BLOCK), ((2 * BLOCK) as u64, 17)]),
+        ("obj?v=2", 0, vec![(BLOCK as u64, BLOCK + 17)]),
+    ] {
+        let reader = source.attach(&cache, "fixture", version)?;
+        reader
+            .read_at((warm * BLOCK) as u64, 1, Alignment::none())
+            .await?;
+        source.calls.lock().clear();
+        let data = reader
+            .read_at(0, size, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        assert_eq!(data, source.bytes);
+        let mut reads = source.calls.lock().clone();
+        reads.sort_unstable();
+        assert_eq!(reads, expected);
+    }
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding cached reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn read_many_coalesces_aligned_blocks_and_preserves_request_order() -> VortexResult<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::new();
+    let alignment = Alignment::new(64);
+    for (version, ranges, expected) in [
+        (
+            "obj?v=1",
+            vec![
+                ((2 * BLOCK + 2) as u64, 4),
+                ((BLOCK + 13) as u64, 7),
+                (1, 0),
+            ],
+            vec![(BLOCK as u64, BLOCK + 17)],
+        ),
+        (
+            "obj?v=2",
+            vec![((2 * BLOCK) as u64, 1), (1, 1)],
+            vec![(0, BLOCK), ((2 * BLOCK) as u64, 17)],
+        ),
+    ] {
+        let reader = source.attach(&cache, "fixture", version)?;
+        source.calls.lock().clear();
+        let buffers = reader
+            .read_many_at_size(ranges.clone(), alignment, 1, source.bytes.len() as u64)
+            .await?;
+        assert_eq!(buffers.len(), ranges.len());
+        for (buffer, (offset, length)) in buffers.into_iter().zip(ranges) {
+            assert!(buffer.is_aligned_to(alignment));
+            let offset = usize::try_from(offset)?;
+            assert_eq!(
+                buffer.try_into_host()?.await?.as_slice(),
+                &source.bytes.as_slice()[offset..offset + length]
+            );
+        }
+        let mut calls = source.calls.lock().clone();
+        calls.sort_unstable();
+        assert_eq!(calls, expected);
+    }
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding cached reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn corrupt_origin_range_publishes_none_of_its_blocks() -> VortexResult<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::new();
+    let reader = source.attach(&cache, "fixture", "obj?v=1")?;
+    source.corrupt.store(true, Ordering::Release);
+    let result = reader.read_at(0, 2 * BLOCK, Alignment::none()).await;
+    assert!(result.is_err_and(|error| error.to_string().contains("Unexpected verified block")));
+    source.corrupt.store(false, Ordering::Release);
+    reader.read_at(0, 2 * BLOCK, Alignment::none()).await?;
+    assert_eq!(*source.calls.lock(), [(0, 2 * BLOCK), (0, 2 * BLOCK)]);
+    drop(reader);
+    Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding cached reader"))?
         .close()
         .await
@@ -232,19 +336,19 @@ async fn concurrent_block_misses_share_work_and_the_waiter_survives_cancellation
     let dir = tempfile::tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::new();
-    for (block, cancel_first) in [(0, false), (BLOCK as u64, true)] {
-        let reader = source.attach(&cache, "shared", "obj?v=1")?;
+    for (version, cancel_first) in [("obj?v=1", false), ("obj?v=2", true)] {
+        let reader = source.attach(&cache, "shared", version)?;
         let (release, gate) = oneshot::channel();
         *source.gate.lock() = Some(gate);
         let before = source.calls.lock().len();
-        let mut leader = reader.read_at(block, 1, Alignment::none());
+        let mut leader = reader.read_at(0, BLOCK + 1, Alignment::none());
         tokio::select! {
             result = &mut leader => vortex_error::vortex_bail!("Initial I/O finished before the gate: {result:?}"),
             () = source.entered.notified() => {}
         }
-        let mut follower = reader.read_at(block + 1, 1, Alignment::none());
+        let mut follower = reader.read_at(BLOCK as u64 + 1, 1, Alignment::none());
         assert!(futures::poll!(&mut follower).is_pending());
-        assert_eq!(source.calls.lock().len(), before + 1);
+        assert_eq!(source.calls.lock()[before..], [(0, 2 * BLOCK)]);
         if cancel_first {
             drop(leader);
             assert!(release.send(()).is_err());
@@ -257,10 +361,12 @@ async fn concurrent_block_misses_share_work_and_the_waiter_survives_cancellation
         tokio::time::timeout(Duration::from_secs(5), follower)
             .await
             .map_err(|e| vortex_err!("Follower stalled: {e}"))??;
-        assert_eq!(
-            source.calls.lock().len(),
-            before + if cancel_first { 2 } else { 1 }
-        );
+        let calls = source.calls.lock();
+        if cancel_first {
+            assert_eq!(calls[before..], [(0, 2 * BLOCK), (BLOCK as u64, BLOCK)]);
+        } else {
+            assert_eq!(calls[before..], [(0, 2 * BLOCK)]);
+        }
     }
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding cached reader"))?

@@ -209,8 +209,10 @@ to share a node cache across versioned posting reads. Pass a `TieredReadScope`
 with the read view's authorization and sharing domain. Use the same
 `TieredReadCache` with Vortex's file opener for other verified object ranges.
 Give the node an exclusive cache directory and explicit RAM, disk and in-flight
-budgets. The cache shares in-flight blocks and verifies disk and source bytes
-before handing them to the scorer.
+budgets. The cache shares in-flight blocks across reads and joins adjacent
+missing blocks into ranges within the same read batch. Each origin GET is at
+most 1 MiB, subject to the configured limits. Every block in a response passes
+verification before the cache publishes any of them.
 
 The bridge constructs configuration internally. It never reads imported INI
 files, an original source directory, external delete maps, SPDK environment
@@ -287,9 +289,8 @@ the same handle with different routing budgets while a read is pending.
    returns. Synchronous C callers use the same prepare and score functions.
 
 With an external posting, open finishes without issuing a posting GET. Routing,
-owner tables, row mappings and page hashes are still fully resident. The next
-cache milestone adds per-node coalescing of concurrent misses and an NVMe block
-cache under the same version-pinned reader.
+owner tables, row mappings and page hashes are still fully resident. The node's
+RAM and disk cache uses the same version-pinned reader.
 
 To exercise replacement on a versioned MinIO bucket, set
 `VORTEX_TEST_MINIO_ENDPOINT`, `VORTEX_TEST_MINIO_BUCKET`,

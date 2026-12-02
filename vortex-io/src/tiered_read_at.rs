@@ -8,7 +8,9 @@ use std::fs::OpenOptions;
 use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -20,15 +22,20 @@ use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::future;
 use futures::future::BoxFuture;
+use futures::future::Either;
 use futures::stream;
 use ring::digest;
 use slatedb_common::single_flight::SingleFlight;
 use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
+use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
@@ -36,8 +43,10 @@ use vortex_error::vortex_err;
 use crate::CoalesceConfig;
 use crate::VortexReadAt;
 use crate::compat::Compat;
+use crate::read_at::check_concurrency;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const BLOCK_KEY_BYTES: usize = digest::SHA256_OUTPUT_LEN + size_of::<u64>();
 type BlockCache = HybridCache<Vec<u8>, Bytes, BuildHasherDefault<DefaultHasher>>;
 
@@ -239,6 +248,12 @@ pub struct TieredReadAt {
     verify: Arc<BlockVerifier>,
 }
 
+struct BlockRequest {
+    block: u64,
+    key: Vec<u8>,
+    response: oneshot::Sender<SharedVortexResult<Bytes>>,
+}
+
 impl TieredReadAt {
     fn block_key(&self, block: u64) -> Vec<u8> {
         let mut key = Vec::with_capacity(BLOCK_KEY_BYTES);
@@ -247,61 +262,194 @@ impl TieredReadAt {
         key
     }
 
-    async fn load_block(&self, block: u64) -> VortexResult<Bytes> {
+    fn block_range(&self, block: u64) -> Range<u64> {
         let block_bytes = self.cache.options.block_bytes as u64;
         let offset = block * block_bytes;
-        let length = usize::try_from((self.size - offset).min(block_bytes))?;
+        offset..offset + (self.size - offset).min(block_bytes)
+    }
+
+    fn valid_block(&self, block: u64, data: &[u8]) -> bool {
+        let range = self.block_range(block);
+        data.len() as u64 == range.end - range.start && (self.verify)(range.start, data).is_ok()
+    }
+
+    async fn load_block(
+        &self,
+        block: u64,
+        requests: &mpsc::Sender<BlockRequest>,
+    ) -> VortexResult<Bytes> {
         let key = self.block_key(block);
+        if let Some(entry) = self.cache.blocks.memory().get(&key)
+            && self.valid_block(block, entry.value())
+        {
+            return Ok(entry.value().clone());
+        }
         self.cache
             .in_flight
             .call(key.clone(), || async {
-                match self.cache.blocks.get(&key).await {
-                    Ok(Some(entry)) => {
-                        let data = entry.value();
-                        if data.len() == length && (self.verify)(offset, data).is_ok() {
-                            return Ok(data.clone());
-                        }
-                        self.cache.blocks.remove(&key);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::debug!(%error, "Vortex tiered cache block could not be read");
-                        self.cache.blocks.remove(&key);
-                    }
-                }
-                let _request = self
-                    .cache
-                    .remote_requests
-                    .acquire()
+                let (response, result) = oneshot::channel();
+                requests
+                    .try_send(BlockRequest {
+                        block,
+                        key,
+                        response,
+                    })
+                    .map_err(|_| vortex_err!("Tiered block request queue unavailable"))?;
+                result
                     .await
-                    .map_err(|e| vortex_err!("Vortex tiered read slots: {e}"))?;
-                let _bytes = self
-                    .cache
-                    .remote_bytes
-                    .acquire_many(u32::try_from(length)?)
-                    .await
-                    .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
-                let buffer = self
-                    .source
-                    .read_at(offset, length, Alignment::none())
-                    .await?
-                    .try_into_host()?
-                    .await?;
-                vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
-                (self.verify)(offset, buffer.as_slice())?;
-                let data = Bytes::from_owner(buffer);
-                self.cache.blocks.insert(key, data.clone());
-                Ok(data)
+                    .map_err(|_| vortex_err!("Tiered block fill did not return a result"))?
+                    .map_err(Into::into)
             })
             .await
     }
 
-    async fn read(
+    async fn probe_block(&self, request: BlockRequest) -> Option<BlockRequest> {
+        match self.cache.blocks.get(&request.key).await {
+            Ok(Some(entry)) => {
+                if self.valid_block(request.block, entry.value()) {
+                    drop(request.response.send(Ok(entry.value().clone())));
+                    return None;
+                }
+                self.cache.blocks.remove(&request.key);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, "Vortex tiered cache block could not be read");
+                self.cache.blocks.remove(&request.key);
+            }
+        }
+        Some(request)
+    }
+
+    fn max_batch_blocks(&self) -> u64 {
+        let options = self.cache.options;
+        let source_limit = self
+            .source
+            .coalesce_config()
+            .map_or(MAX_BATCH_BYTES as u64, |config| config.max_size);
+        let limit = source_limit
+            .min(MAX_BATCH_BYTES as u64)
+            .min(options.in_flight_bytes as u64)
+            .min(options.max_range_bytes as u64);
+        (limit / options.block_bytes as u64).max(1)
+    }
+
+    async fn fetch_blocks(
         &self,
-        offset: u64,
-        length: usize,
-        alignment: Alignment,
-    ) -> VortexResult<ByteBuffer> {
+        requests: &[BlockRequest],
+        slots: &Semaphore,
+    ) -> VortexResult<Vec<Bytes>> {
+        let (first, last) = requests
+            .first()
+            .zip(requests.last())
+            .ok_or_else(|| vortex_err!("Empty tiered origin read"))?;
+        let offset = self.block_range(first.block).start;
+        let length = usize::try_from(self.block_range(last.block).end - offset)?;
+        let _slot = slots
+            .acquire()
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered source slots: {e}"))?;
+        let _request = self
+            .cache
+            .remote_requests
+            .acquire()
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered read slots: {e}"))?;
+        let _bytes = self
+            .cache
+            .remote_bytes
+            .acquire_many(u32::try_from(length)?)
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
+        (self.authorize)().await?;
+        let buffer = self
+            .source
+            .read_at(offset, length, Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
+        if first.block == last.block {
+            (self.verify)(offset, buffer.as_slice())?;
+            return Ok(vec![Bytes::from_owner(buffer)]);
+        }
+        requests
+            .iter()
+            .map(|request| {
+                let range = self.block_range(request.block);
+                let start = usize::try_from(range.start - offset)?;
+                let end = usize::try_from(range.end - offset)?;
+                let block = &buffer.as_slice()[start..end];
+                (self.verify)(range.start, block)?;
+                // Each cache entry owns its bytes so a surviving block cannot pin a whole batch.
+                Ok(Bytes::copy_from_slice(block))
+            })
+            .collect()
+    }
+
+    async fn fill_blocks(&self, requests: Vec<BlockRequest>, slots: &Semaphore) {
+        match self.fetch_blocks(&requests, slots).await {
+            Ok(blocks) => {
+                for (request, bytes) in requests.into_iter().zip(blocks) {
+                    self.cache.blocks.insert(request.key, bytes.clone());
+                    drop(request.response.send(Ok(bytes)));
+                }
+            }
+            Err(error) => {
+                let error = Arc::new(error);
+                for request in requests {
+                    drop(request.response.send(Err(Arc::clone(&error))));
+                }
+            }
+        }
+    }
+
+    async fn serve_window(&self, mut requests: mpsc::Receiver<BlockRequest>, slots: &Semaphore) {
+        let max_blocks = self.max_batch_blocks();
+        while let Some(first) = requests.recv().await {
+            let mut pending = vec![first];
+            while let Ok(request) = requests.try_recv() {
+                pending.push(request);
+            }
+            let mut missing: Vec<_> = stream::iter(pending)
+                .map(|request| self.probe_block(request))
+                .buffer_unordered(self.concurrency())
+                .filter_map(future::ready)
+                .collect()
+                .await;
+            missing.sort_unstable_by_key(|request| request.block);
+            let mut batches: Vec<Vec<BlockRequest>> = Vec::new();
+            for request in missing {
+                let tail = batches.last_mut().filter(|batch| {
+                    (batch.len() as u64) < max_blocks
+                        && batch
+                            .last()
+                            .is_some_and(|last| last.block + 1 == request.block)
+                });
+                if let Some(batch) = tail {
+                    batch.push(request);
+                } else {
+                    batches.push(vec![request]);
+                }
+            }
+            stream::iter(batches)
+                .for_each_concurrent(self.concurrency(), |batch| self.fill_blocks(batch, slots))
+                .await;
+        }
+    }
+
+    async fn load_window(&self, blocks: Range<u64>, slots: &Semaphore) -> VortexResult<Vec<Bytes>> {
+        let (requests, pending) = mpsc::channel(usize::try_from(blocks.end - blocks.start)?);
+        let loads = future::try_join_all(blocks.map(|block| self.load_block(block, &requests)));
+        // Poll the single-flight leaders first to queue adjacent misses. Both sides belong to the
+        // read, so dropping it releases the leaders and lets other readers elect their own.
+        match future::select(pin!(loads), pin!(self.serve_window(pending, slots))).await {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => Err(vortex_err!("Tiered block request queue closed early")),
+        }
+    }
+
+    fn checked_range(&self, offset: u64, length: usize) -> VortexResult<Range<u64>> {
         let end = offset
             .checked_add(u64::try_from(length)?)
             .ok_or_else(|| vortex_err!("Tiered read range overflow"))?;
@@ -309,6 +457,17 @@ impl TieredReadAt {
             end <= self.size && length <= self.cache.options.max_range_bytes,
             "Tiered read exceeds object size or configured range limit"
         );
+        Ok(offset..end)
+    }
+
+    async fn read(
+        &self,
+        range: Range<u64>,
+        alignment: Alignment,
+        slots: &Semaphore,
+    ) -> VortexResult<ByteBuffer> {
+        let Range { start: offset, end } = range;
+        let length = usize::try_from(end - offset)?;
         if length == 0 {
             return Ok(ByteBuffer::empty().aligned(alignment));
         }
@@ -317,28 +476,90 @@ impl TieredReadAt {
         let first = offset / block_bytes;
         let last = (end - 1) / block_bytes;
         if first == last {
-            let data = self.load_block(first).await?;
+            let data = self.load_window(first..first + 1, slots).await?;
             let start = usize::try_from(offset % block_bytes)?;
-            return Ok(ByteBuffer::from(data.slice(start..start + length)).aligned(alignment));
+            return Ok(ByteBuffer::from(data[0].slice(start..start + length)).aligned(alignment));
         }
 
         let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
-        let mut pending = stream::iter(first..=last)
-            .map(|block| async move {
-                Ok::<_, vortex_error::VortexError>((block, self.load_block(block).await?))
+        let window_blocks = MAX_BATCH_BYTES / self.cache.options.block_bytes;
+        let mut pending = stream::iter((first..=last).step_by(window_blocks))
+            .map(|start| async move {
+                let end = (start + window_blocks as u64).min(last + 1);
+                let blocks = self.load_window(start..end, slots).await;
+                (start..end, blocks)
             })
             .buffer_unordered(self.concurrency());
-        while let Some(next) = pending.next().await {
-            let (block, bytes) = next?;
-            let block_start = block * block_bytes;
-            let begin = offset.max(block_start);
-            let limit = end.min(block_start + bytes.len() as u64);
-            let start = usize::try_from(begin - offset)?;
-            let from = usize::try_from(begin - block_start)?;
-            let copy = usize::try_from(limit - begin)?;
-            output.as_mut_slice()[start..start + copy].copy_from_slice(&bytes[from..from + copy]);
+        while let Some((ordinals, blocks)) = pending.next().await {
+            for (block, bytes) in ordinals.zip(blocks?) {
+                let block_start = block * block_bytes;
+                let begin = offset.max(block_start);
+                let limit = end.min(block_start + bytes.len() as u64);
+                let start = usize::try_from(begin - offset)?;
+                let from = usize::try_from(begin - block_start)?;
+                let copy = usize::try_from(limit - begin)?;
+                output.as_mut_slice()[start..start + copy]
+                    .copy_from_slice(&bytes[from..from + copy]);
+            }
         }
         Ok(output.freeze())
+    }
+
+    fn group_ranges(&self, ordered: &[(usize, Range<u64>)]) -> Vec<(Range<u64>, Range<usize>)> {
+        let block_bytes = self.cache.options.block_bytes as u64;
+        let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+        for (position, (_, range)) in ordered.iter().enumerate() {
+            if let Some((span, members)) = groups.last_mut() {
+                let end = span.end.max(range.end);
+                // Align before testing adjacency so there is no unrequested block in the gap.
+                if range.start / block_bytes <= (span.end - 1) / block_bytes + 1
+                    && end - span.start <= MAX_BATCH_BYTES as u64
+                {
+                    span.end = end;
+                    members.end = position + 1;
+                    continue;
+                }
+            }
+            groups.push((range.clone(), position..position + 1));
+        }
+        groups
+    }
+
+    async fn read_ranges(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        concurrency: usize,
+    ) -> VortexResult<Vec<BufferHandle>> {
+        let empty = BufferHandle::new_host(ByteBuffer::empty().aligned(alignment));
+        let mut output = vec![empty; ranges.len()];
+        let mut ordered = Vec::with_capacity(ranges.len());
+        for (ordinal, (offset, length)) in ranges.into_iter().enumerate() {
+            let range = self.checked_range(offset, length)?;
+            if !range.is_empty() {
+                ordered.push((ordinal, range));
+            }
+        }
+        ordered.sort_unstable_by_key(|(_, range)| range.start);
+
+        let slots = Semaphore::new(concurrency);
+        let slots = &slots;
+        let mut pending = stream::iter(self.group_ranges(&ordered))
+            .map(|(range, members)| async move {
+                let start = range.start;
+                (start, members, self.read(range, alignment, slots).await)
+            })
+            .buffer_unordered(concurrency);
+        while let Some((start, members, result)) = pending.next().await {
+            let data = result?;
+            for (ordinal, range) in &ordered[members] {
+                let from = usize::try_from(range.start - start)?;
+                let to = usize::try_from(range.end - start)?;
+                let bytes = data.slice_unaligned(from..to).aligned(alignment);
+                output[*ordinal] = BufferHandle::new_host(bytes);
+            }
+        }
+        Ok(output)
     }
 }
 
@@ -385,9 +606,29 @@ impl VortexReadAt for TieredReadAt {
         let reader = self.clone();
         Compat::new(async move {
             (reader.authorize)().await?;
-            let data = reader.read(offset, length, alignment).await?;
+            let range = reader.checked_range(offset, length)?;
+            let slots = Semaphore::new(reader.concurrency());
+            let data = reader.read(range, alignment, &slots).await?;
             (reader.authorize)().await?;
             Ok(BufferHandle::new_host(data))
+        })
+        .boxed()
+    }
+
+    fn read_many(
+        &self,
+        ranges: Vec<(u64, usize)>,
+        alignment: Alignment,
+        max_concurrency: usize,
+    ) -> BoxFuture<'_, VortexResult<Vec<BufferHandle>>> {
+        Compat::new(async move {
+            check_concurrency(max_concurrency)?;
+            (self.authorize)().await?;
+            let data = self
+                .read_ranges(ranges, alignment, self.concurrency().min(max_concurrency))
+                .await?;
+            (self.authorize)().await?;
+            Ok(data)
         })
         .boxed()
     }

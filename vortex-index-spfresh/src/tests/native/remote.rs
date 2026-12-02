@@ -215,10 +215,11 @@ impl PostingQuery<'_> {
             );
         }
         let reads = traced.ranges.lock();
-        assert_eq!(reads.len(), 1);
-        let (offset, len) = reads[0];
-        assert!(offset >= 4096 && len > 0 && (len as u64) < self.posting.size);
-        assert!(offset + len as u64 <= self.posting.size);
+        assert!(!reads.is_empty());
+        for &(offset, len) in reads.iter() {
+            assert!(offset >= 4096 && len > 0 && (len as u64) < self.posting.size);
+            assert!(offset + len as u64 <= self.posting.size);
+        }
         Ok(index)
     }
 
@@ -242,10 +243,15 @@ impl PostingQuery<'_> {
             .provider()?
             .with_posting_cache(Arc::clone(&cache), scope.clone());
         let index = self.cold(&provider, traced, sound).await?;
+        let cold_reads = {
+            let reads = traced.ranges.lock();
+            assert!(reads.iter().any(|&(_, len)| len > 4096), "{reads:?}");
+            reads.len()
+        };
         if sound {
             scan_vortex_file_with_same_cache(self.root, &cache, scope.clone()).await?;
             assert_eq!(self.search(index.as_ref()).await?, self.expected);
-            assert_eq!(traced.ranges.lock().len(), 1);
+            assert_eq!(traced.ranges.lock().len(), cold_reads);
         }
         drop(index);
         drop(provider);
@@ -257,7 +263,7 @@ impl PostingQuery<'_> {
                 .with_posting_cache(Arc::clone(&reopened), scope);
             let index = self.open(&provider, traced).await?;
             assert_eq!(self.search(index.as_ref()).await?, self.expected);
-            assert_eq!(traced.ranges.lock().len(), 1);
+            assert_eq!(traced.ranges.lock().len(), cold_reads);
             drop(index);
             drop(provider);
             close_cache(reopened).await?;
@@ -290,13 +296,26 @@ async fn query_versions(
     let mut opts = options(1)?;
     opts.backend_options =
         Bytes::from_static(br#"{"max_check":1024,"internal_results":1,"search_pages":12}"#);
+    #[cfg(feature = "tiered-cache")]
+    if matches!(mode, ReadMode::Tiered) {
+        opts.backend_options =
+            Bytes::from_static(br#"{"max_check":1024,"internal_results":8,"search_pages":12}"#);
+    }
     let visibility = filter(&control.snapshot)?;
     let query = vector(35);
     let expected = vector_search.search(&query, &opts, &visibility).await?;
     assert_eq!(expected.len(), 1);
     drop(local_index);
 
-    let corrupt = Bytes::from(vec![0x5a; original.len()]);
+    let mut corrupt = original.to_vec();
+    let corrupt_from = match mode {
+        ReadMode::Direct => 0,
+        // Leave early pages intact so the request for later adjacent pages sees corruption.
+        #[cfg(feature = "tiered-cache")]
+        ReadMode::Tiered => corrupt.len() / 2,
+    };
+    corrupt[corrupt_from..].fill(0x5a);
+    let corrupt = Bytes::from(corrupt);
     let (pinned, wrong): (Arc<dyn VortexReadAt>, Arc<dyn VortexReadAt>) =
         if let Some((s3, namespace)) = s3 {
             let key = ObjectPath::from(format!(
@@ -363,6 +382,7 @@ async fn query_versions(
         match mode {
             ReadMode::Direct => {
                 trial.cold(&trial.provider()?, &traced, sound).await?;
+                assert_eq!(traced.ranges.lock().len(), 1);
             }
             #[cfg(feature = "tiered-cache")]
             ReadMode::Tiered => trial.assert_cached(&traced, sound).await?,
