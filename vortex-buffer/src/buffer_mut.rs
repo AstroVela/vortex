@@ -111,9 +111,15 @@ impl<T> BufferMut<T> {
     ) -> Self {
         let preferred_alignment = preferred_alignment.unwrap_or(Alignment::of::<u8>());
         let actual_alignment = max(preferred_alignment, alignment);
-        let mut bytes = BytesMut::zeroed((len * size_of::<T>()) + *actual_alignment);
+        let byte_len = len
+            .checked_mul(size_of::<T>())
+            .vortex_expect("Buffer length overflow");
+        let capacity = byte_len
+            .checked_add(*actual_alignment)
+            .vortex_expect("Aligned buffer length overflow");
+        let mut bytes = BytesMut::zeroed(capacity);
         bytes.advance(bytes.as_ptr().align_offset(*actual_alignment));
-        unsafe { bytes.set_len(len * size_of::<T>()) };
+        bytes.truncate(byte_len);
         let actual_len = bytes.len().checked_div(size_of::<T>()).unwrap_or(0);
         Self {
             bytes,

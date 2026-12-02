@@ -17,6 +17,7 @@ use vortex_array::dtype::StructFields;
 use vortex_array::expr::BoundExpression;
 use vortex_array::expr::ExactBoundExpr;
 use vortex_error::VortexResult;
+use vortex_io::ReadAuthorization;
 use vortex_layout::ArrayFuture;
 use vortex_layout::LayoutReader;
 use vortex_layout::LayoutReaderRef;
@@ -89,6 +90,10 @@ impl FileStatsLayoutReader {
 }
 
 impl LayoutReader for FileStatsLayoutReader {
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.child.read_authorization()
+    }
+
     fn name(&self) -> &Arc<str> {
         self.child.name()
     }
@@ -117,24 +122,26 @@ impl LayoutReader for FileStatsLayoutReader {
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
         let key = ExactBoundExpr(expr.clone());
-
-        // Check cache first with read-only lock.
-        if let Some(pruned) = self.prune_cache.get(&key) {
-            if *pruned {
-                return Ok(MaskFuture::ready(Mask::new_false(mask.len())));
-            }
+        let cached = self.prune_cache.get(&key).map(|pruned| *pruned);
+        let pruned = if let Some(pruned) = cached {
+            pruned
+        } else {
+            let pruned = self.evaluate_file_stats(expr)?;
+            self.prune_cache.insert(key, pruned);
+            pruned
+        };
+        if !pruned {
             return self.child.pruning_evaluation(row_range, expr, mask);
         }
 
-        // Evaluate and cache.
-        let pruned = self.evaluate_file_stats(expr)?;
-        self.prune_cache.insert(key, pruned);
-
-        if pruned {
-            Ok(MaskFuture::ready(Mask::new_false(mask.len())))
-        } else {
-            self.child.pruning_evaluation(row_range, expr, mask)
-        }
+        let empty = Mask::new_false(mask.len());
+        let Some(authorize) = self.read_authorization() else {
+            return Ok(MaskFuture::ready(empty));
+        };
+        Ok(MaskFuture::new(empty.len(), async move {
+            authorize().await?;
+            Ok(empty)
+        }))
     }
 
     fn filter_evaluation(

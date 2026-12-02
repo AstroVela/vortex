@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::alloc::Layout;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -199,12 +200,17 @@ pub async fn read_at_bounded(
     length: usize,
     alignment: Alignment,
 ) -> VortexResult<BufferHandle> {
+    check_read_allocation(length, alignment)?;
     let Some(cap) = reader.max_read_size().filter(|cap| length > cap.get()) else {
         return reader.read_at(offset, length, alignment).await;
     };
-    offset
+    let end = offset
         .checked_add(u64::try_from(length)?)
         .ok_or_else(|| vortex_err!("Bounded read range overflow"))?;
+    vortex_ensure!(
+        end <= reader.size().await?,
+        "Bounded read exceeds the source size"
+    );
     let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
     let mut position = offset;
     for part in output.as_mut_slice().chunks_mut(cap.get()) {
@@ -221,6 +227,15 @@ pub async fn read_at_bounded(
         authorize().await?;
     }
     Ok(BufferHandle::new_host(output.freeze()))
+}
+
+pub(crate) fn check_read_allocation(length: usize, alignment: Alignment) -> VortexResult<()> {
+    let capacity = length
+        .checked_add(*alignment.max(Alignment::DEFAULT_ALIGNMENT))
+        .ok_or_else(|| vortex_err!("Aligned read size exceeds the host allocation limit"))?;
+    Layout::array::<u8>(capacity)
+        .map_err(|_| vortex_err!("Aligned read size exceeds the host allocation limit"))?;
+    Ok(())
 }
 
 pub(crate) fn check_concurrency(max_concurrency: usize) -> VortexResult<()> {

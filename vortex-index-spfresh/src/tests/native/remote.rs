@@ -20,6 +20,8 @@ use bytes::Bytes;
 #[cfg(feature = "tiered-cache")]
 use futures::FutureExt;
 #[cfg(feature = "tiered-cache")]
+use futures::StreamExt;
+#[cfg(feature = "tiered-cache")]
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
@@ -28,7 +30,13 @@ use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
 #[cfg(feature = "tiered-cache")]
+use vortex::scan::DataSource;
+#[cfg(feature = "tiered-cache")]
 use vortex::scan::ScanRequest;
+#[cfg(feature = "tiered-cache")]
+use vortex::scan::selection::Selection;
+#[cfg(feature = "tiered-cache")]
+use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 #[cfg(feature = "tiered-cache")]
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
@@ -43,17 +51,23 @@ use vortex_array::expr::stats::Precision;
 #[cfg(feature = "tiered-cache")]
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::Alignment;
+#[cfg(feature = "tiered-cache")]
+use vortex_buffer::Buffer;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 #[cfg(feature = "tiered-cache")]
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 #[cfg(feature = "tiered-cache")]
+use vortex_file::FileStatistics;
+#[cfg(feature = "tiered-cache")]
 use vortex_file::OpenOptionsSessionExt;
 #[cfg(feature = "tiered-cache")]
 use vortex_file::multi::MultiFileSession;
 #[cfg(feature = "tiered-cache")]
 use vortex_file::multi::open_cached;
+#[cfg(feature = "tiered-cache")]
+use vortex_file::v2::FileStatsLayoutReader;
 use vortex_index::Index;
 use vortex_index::IndexArtifact;
 use vortex_index::IndexProvider;
@@ -77,6 +91,8 @@ use vortex_io::tiered_read_at::TieredReadOptions;
 use vortex_io::tiered_read_at::TieredReadScope;
 #[cfg(feature = "tiered-cache")]
 use vortex_layout::layouts::row_idx::row_idx;
+#[cfg(feature = "tiered-cache")]
+use vortex_layout::scan::layout::LayoutReaderDataSource;
 #[cfg(feature = "tiered-cache")]
 use vortex_layout::segments::MokaSegmentCache;
 #[cfg(feature = "tiered-cache")]
@@ -305,8 +321,39 @@ async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult
     );
     let opened = open_cached(&session, Arc::clone(&reader), "file", None, &|opts| opts).await?;
     assert_eq!(opened.row_count(), 128);
-    let empty_plan = file
-        .data_source()?
+    let stats = file
+        .file_stats()
+        .cloned()
+        .unwrap_or_else(|| FileStatistics::new(Arc::from([]), Arc::from([])));
+    let reader_with_stats = Arc::new(FileStatsLayoutReader::new(
+        file.layout_reader()?,
+        stats,
+        session.clone(),
+    ));
+    let scoped_source = LayoutReaderDataSource::new(reader_with_stats, session.clone())
+        .with_split_max_row_count(64);
+    assert!(matches!(scoped_source.row_count(), Precision::Absent));
+    let selected = scoped_source
+        .scan(ScanRequest {
+            projection: pack(
+                std::iter::empty::<(&str, Expression)>(),
+                Nullability::NonNullable,
+            ),
+            selection: Selection::IncludeByIndex(StrictSortedBuffer::try_new(Buffer::from_iter(
+                [127],
+            ))?),
+            limit: Some(1),
+            ..ScanRequest::default()
+        })
+        .await?;
+    let selected_rows = selected
+        .partitions()
+        .map(|partition| partition?.execute())
+        .try_flatten()
+        .try_fold(0, |count, rows| async move { Ok(count + rows.len()) })
+        .await?;
+    assert_eq!(selected_rows, 1);
+    let empty_plan = scoped_source
         .scan(ScanRequest {
             row_range: Some(0..0),
             ..ScanRequest::default()

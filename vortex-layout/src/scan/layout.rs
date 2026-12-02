@@ -27,6 +27,7 @@ use vortex_array::stream::ArrayStreamExt;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_io::ReadAuthorization;
 use vortex_mask::Mask;
 use vortex_metrics::MetricsRegistry;
 use vortex_scan::DataSource;
@@ -145,8 +146,7 @@ impl DataSource for LayoutReaderDataSource {
             && filter.is_none()
         {
             // FIXME(ngates): extract out maybe?
-            let row_count = row_range.end - row_range.start;
-            let row_count = scan_request.selection.row_count(row_count);
+            let row_count = scan_request.selection.row_count_in(&row_range);
 
             // Apply the limit.
             let row_count = if let Some(limit) = scan_request.limit {
@@ -258,18 +258,13 @@ impl Stream for LayoutReaderScan {
             .saturating_add(this.split_size)
             .min(this.end_row);
         let row_range = this.next_row..split_end;
-        let split_rows = split_end - this.next_row;
-
         let split_limit = this.limit;
-        // Only decrement the remaining limit when there is no filter. With a filter,
-        // the actual output row count is unknown (could be anywhere from 0 to split_rows),
-        // so decrementing by split_rows would be too aggressive and could stop producing
-        // splits before the limit is reached. Instead, pass the full remaining limit to
-        // each split and let the engine enforce the exact limit at the stream level.
+        // Charge selected rows. A filter makes the output count unknown, so the engine
+        // then enforces the limit after reading the split results.
         if this.filter.is_none()
             && let Some(ref mut limit) = this.limit
         {
-            *limit = limit.saturating_sub(split_rows);
+            *limit = limit.saturating_sub(this.selection.row_count_in(&row_range));
         }
 
         let split = Box::new(LayoutReaderSplit {
@@ -326,8 +321,7 @@ impl Partition for LayoutReaderSplit {
         if self.reader.read_authorization().is_some() {
             return Precision::Absent;
         }
-        let row_count = self.row_range.end - self.row_range.start;
-        let row_count = self.selection.row_count(row_count);
+        let row_count = self.selection.row_count_in(&self.row_range);
         let row_count = self.limit.map_or(row_count, |limit| row_count.min(limit));
 
         if self.filter.is_some() {
@@ -339,6 +333,10 @@ impl Partition for LayoutReaderSplit {
 
     fn byte_size(&self) -> Precision<u64> {
         Precision::Absent
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.reader.read_authorization()
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {

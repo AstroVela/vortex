@@ -281,6 +281,30 @@ async fn capped_origin_accepts_batches_and_blocks_larger_than_the_cap() -> Vorte
 }
 
 #[tokio::test]
+async fn invalid_allocations_and_out_of_bounds_splits_issue_no_reads() -> VortexResult<()> {
+    let source = Origin::with_limits(2, NonZeroUsize::new(BLOCK));
+    let overflow = read_at_bounded(source.as_ref(), 0, usize::MAX, Alignment::none()).await;
+    assert!(overflow.is_err_and(|error| error.to_string().contains("host allocation limit")));
+    let end = read_at_bounded(source.as_ref(), BLOCK as u64, 2 * BLOCK, Alignment::none()).await;
+    assert!(end.is_err_and(|error| error.to_string().contains("exceeds the source size")));
+
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let reader = source.attach(&cache, "fixture", "fixture?v=1")?;
+    let large_alignment = Alignment::new(1 << (usize::BITS - 1));
+    let single = reader.read_at(0, 1, large_alignment).await;
+    assert!(single.is_err_and(|error| error.to_string().contains("host allocation limit")));
+    let batch = reader.read_many(vec![], large_alignment, 1).await;
+    assert!(batch.is_err_and(|error| error.to_string().contains("host allocation limit")));
+    assert!(source.calls.lock().is_empty());
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
 async fn nested_tiered_origins_are_rejected() -> VortexResult<()> {
     let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);

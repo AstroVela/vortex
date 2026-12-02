@@ -42,6 +42,7 @@ use vortex_array::stats::StatsSet;
 use vortex_array::stream::SendableArrayStream;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_io::ReadAuthorization;
 use vortex_session::VortexSession;
 
 /// A sendable stream of partitions.
@@ -195,6 +196,13 @@ pub trait Partition: 'static + Send {
 
     /// Returns an estimate of the byte size for this partition.
     fn byte_size(&self) -> Precision<u64>;
+
+    /// Live authorization for each result from this partition.
+    ///
+    /// Adapters that buffer or transform those results check this capability before delivery.
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        None
+    }
 
     /// Serialize this partition for a remote worker.
     fn serialize(&self) -> VortexResult<Option<Vec<u8>>> {

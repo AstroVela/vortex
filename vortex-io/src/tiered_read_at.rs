@@ -30,10 +30,10 @@ use async_fs::unix::DirBuilderExt;
 use bytes::Bytes;
 use foyer::BlockEngineConfig;
 use foyer::DeviceBuilder;
-use foyer::FileDeviceBuilder;
 use foyer::HybridCache;
 use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
+use foyer_storage::FileDeviceBuilder;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future;
@@ -64,6 +64,7 @@ use crate::VortexReadAt;
 use crate::combine_read_authorization;
 use crate::compat::Compat;
 use crate::read_at::check_concurrency;
+use crate::read_at::check_read_allocation;
 use crate::read_at::read_at_bounded;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
@@ -699,6 +700,7 @@ impl TieredReadAt {
     ) -> VortexResult<ByteBuffer> {
         let Range { start: offset, end } = range;
         let length = usize::try_from(end - offset)?;
+        check_read_allocation(length, alignment)?;
         if length == 0 {
             return Ok(ByteBuffer::empty().aligned(alignment));
         }
@@ -762,10 +764,12 @@ impl TieredReadAt {
         alignment: Alignment,
         concurrency: usize,
     ) -> VortexResult<Vec<BufferHandle>> {
+        check_read_allocation(0, alignment)?;
         let empty = BufferHandle::new_host(ByteBuffer::empty().aligned(alignment));
         let mut output = vec![empty; ranges.len()];
         let mut ordered = Vec::with_capacity(ranges.len());
         for (ordinal, (offset, length)) in ranges.into_iter().enumerate() {
+            check_read_allocation(length, alignment)?;
             let range = self.checked_range(offset, length)?;
             if !range.is_empty() {
                 ordered.push((ordinal, range));

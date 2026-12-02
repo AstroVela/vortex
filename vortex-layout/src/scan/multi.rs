@@ -47,6 +47,7 @@ use vortex_error::SharedVortexResult;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_io::ReadAuthorization;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_scan::DataSource;
@@ -565,8 +566,7 @@ impl Partition for MultiLayoutPartition {
         let Some(row_range) = self.request.row_range.as_ref() else {
             return Precision::Absent;
         };
-        let row_count = row_range.end - row_range.start;
-        let row_count = self.request.selection.row_count(row_count);
+        let row_count = self.request.selection.row_count_in(row_range);
         let row_count = self
             .request
             .limit
@@ -585,6 +585,10 @@ impl Partition for MultiLayoutPartition {
 
     fn byte_size(&self) -> Precision<u64> {
         Precision::Absent
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.reader.read_authorization()
     }
 
     fn execute(self: Box<Self>) -> VortexResult<SendableArrayStream> {
