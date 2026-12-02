@@ -109,7 +109,7 @@ index 915205a..0f02ef0 100644
 \ No newline at end of file
 +#endif // _SPTAG_COMMON_DATASET_H_
 diff --git a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
-index 345107a..63b3520 100644
+index 345107a..095b945 100644
 --- a/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 +++ b/AnnService/inc/Core/SPANN/ExtraStaticSearcher.h
 @@ -83,6 +83,39 @@ namespace SPTAG
@@ -285,7 +285,7 @@ index 345107a..63b3520 100644
                      }
                      postingListSize[i] = postingSizeLimit;
                  }
-@@ -748,6 +832,203 @@ namespace SPTAG
+@@ -748,6 +832,211 @@ namespace SPTAG
                  return m_listInfos[postingID].listEleCount != 0;
              }
  
@@ -417,6 +417,14 @@ index 345107a..63b3520 100644
 +
 +            bool HasPostingMembers() const { return !m_rowOwners.empty(); }
 +
++#ifdef VORTEX_SPFRESH_POSTING_SWAP_PROBE
++            std::pair<const SizeType*, const SizeType*> ProbeRowOwners(uint32_t row) const
++            {
++                return {m_rowOwners.data() + m_rowOwnerOffsets[row],
++                        m_rowOwners.data() + m_rowOwnerOffsets[row + 1]};
++            }
++#endif
++
 +            bool SelectPostingOwners(const uint8_t* allowed, uint32_t rows, size_t maxCheck, size_t postingLimit,
 +                                     std::vector<SizeType>& owners, size_t& preferredCount) const
 +            {
@@ -489,7 +497,7 @@ index 345107a..63b3520 100644
          private:
              struct ListInfo
              {
-@@ -760,6 +1041,10 @@ namespace SPTAG
+@@ -760,6 +1049,10 @@ namespace SPTAG
                  std::uint64_t listOffset = 0;
  
                  std::uint16_t pageOffset = 0;
@@ -500,7 +508,7 @@ index 345107a..63b3520 100644
              };
  
              int LoadingHeadInfo(const std::string& p_file, int p_postingPageLimit, std::vector<ListInfo>& m_listInfos)
-@@ -835,7 +1120,10 @@ namespace SPTAG
+@@ -835,7 +1128,10 @@ namespace SPTAG
                          LOG(Helper::LogLevel::LL_Error, "Failed to read head info file!\n");
                          throw std::runtime_error("Failed read file in LoadingHeadInfo");
                      }
@@ -512,7 +520,7 @@ index 345107a..63b3520 100644
                      if (!m_enableDataCompression)
                      {
                          listInfo->listTotalBytes = listInfo->listEleCount * m_vectorInfoSize;
-@@ -1315,6 +1603,12 @@ namespace SPTAG
+@@ -1315,6 +1611,12 @@ namespace SPTAG
              std::string m_extraFullGraphFile;
  
              std::vector<ListInfo> m_listInfos;
@@ -636,10 +644,20 @@ index 2f056ec..c974135 100644
  
              Helper::RequestQueue m_processIocp;
 diff --git a/AnnService/inc/Core/SPANN/Index.h b/AnnService/inc/Core/SPANN/Index.h
-index 2f0ca35..3b8e931 100644
+index 2f0ca35..b3379fa 100644
 --- a/AnnService/inc/Core/SPANN/Index.h
 +++ b/AnnService/inc/Core/SPANN/Index.h
-@@ -124,7 +124,22 @@ namespace SPTAG
+@@ -38,6 +38,9 @@ namespace SPTAG
+ 
+     namespace SPANN
+     {
++#ifdef VORTEX_SPFRESH_POSTING_SWAP_PROBE
++        template<typename T> class ExtraStaticSearcher;
++#endif
+         template<typename T>
+         class Index : public VectorIndex
+         {
+@@ -124,7 +127,30 @@ namespace SPTAG
  
              ErrorCode BuildIndex(const void* p_data, SizeType p_vectorNum, DimensionType p_dimension, bool p_normalized = false, bool p_shareOwnership = false);
              ErrorCode BuildIndex(bool p_normalized = false);
@@ -650,6 +668,14 @@ index 2f0ca35..3b8e931 100644
 +                                     uint32_t rows, SearchStats* stats) const;
 +            using PostingVisitor = std::function<void(ExtraWorkSpace&, COMMON::QueryResultSet<T>&,
 +                                                     const std::vector<SizeType>&)>;
++#ifdef VORTEX_SPFRESH_POSTING_SWAP_PROBE
++            using RankedPosting = std::pair<float, SizeType>;
++            using RankedPostingProbe = std::function<void(const ExtraStaticSearcher<T>&, const uint8_t*,
++                                                          const std::vector<uint8_t>&,
++                                                          const std::vector<RankedPosting>&,
++                                                          std::vector<RankedPosting>&)>;
++            inline static thread_local const RankedPostingProbe* m_rankedPostingProbe = nullptr;
++#endif
 +            ErrorCode RoutePostings(QueryResult& query, const uint8_t* allowed, uint32_t rows, SearchStats* stats,
 +                                    const PostingVisitor& visit) const;
 +#endif
@@ -1166,7 +1192,7 @@ index e1ef2cf..ee338eb 100644
                  LOG(Helper::LogLevel::LL_Info, "Using AVX512 InstructionSet!\n");
              else if (HW_AVX2)
 diff --git a/AnnService/src/Core/SPANN/SPANNIndex.cpp b/AnnService/src/Core/SPANN/SPANNIndex.cpp
-index 76f835a..aa46e3e 100644
+index 76f835a..f333c58 100644
 --- a/AnnService/src/Core/SPANN/SPANNIndex.cpp
 +++ b/AnnService/src/Core/SPANN/SPANNIndex.cpp
 @@ -2,9 +2,19 @@
@@ -1255,7 +1281,7 @@ index 76f835a..aa46e3e 100644
  
              return ErrorCode::Success;
          }
-@@ -312,56 +334,243 @@ namespace SPTAG
+@@ -312,56 +334,268 @@ namespace SPTAG
  
  #pragma region K-NN search
  
@@ -1434,19 +1460,44 @@ index 76f835a..aa46e3e 100644
 +                        // slots on the nearest matching heads that cover additional rows.
 +                        const size_t bytes = (static_cast<size_t>(rows) + 7) / 8;
 +                        std::vector<uint8_t> uncovered(allowed, allowed + bytes);
++#ifdef VORTEX_SPFRESH_POSTING_SWAP_PROBE
++                        std::vector<RankedPosting> shortlist;
++                        if (m_rankedPostingProbe) shortlist.reserve(postingLimit);
++#endif
 +                        size_t selected = 0;
-+                        const auto cover = [&](const auto& candidate) {
++                        const auto emit = [&](const auto& candidate) {
 +                            const auto [distance, head] = candidate;
-+                            if (!postings->CoverPostingRows(head, m_vectorTranslateMap.get()[head], uncovered.data())) return;
 +                            const auto row = admitHead(head);
 +                            if (row >= 0) p_queryResults->AddPoint(row, distance);
++                        };
++                        const auto cover = [&](const auto& candidate) {
++                            const auto head = candidate.second;
++                            if (!postings->CoverPostingRows(head, m_vectorTranslateMap.get()[head], uncovered.data())) return;
 +                            ++selected;
++#ifdef VORTEX_SPFRESH_POSTING_SWAP_PROBE
++                            if (m_rankedPostingProbe) {
++                                shortlist.push_back(candidate);
++                                return;
++                            }
++#endif
++                            emit(candidate);
 +                        };
 +                        std::for_each(ranked.begin(), cut, cover);
 +                        if (selected < postingLimit) {
 +                            std::sort(cut, ranked.end());
 +                            for (auto it = cut; it != ranked.end() && selected < postingLimit; ++it) cover(*it);
 +                        }
++#ifdef VORTEX_SPFRESH_POSTING_SWAP_PROBE
++                        if (m_rankedPostingProbe) {
++                            if (shortlist.size() == postingLimit &&
++                                std::all_of(shortlist.begin(), shortlist.end(), [&](const auto& candidate) {
++                                    return m_extraSearcher->CheckValidPosting(candidate.second);
++                                })) {
++                                (*m_rankedPostingProbe)(*postings, allowed, uncovered, ranked, shortlist);
++                            }
++                            for (const auto& candidate : shortlist) emit(candidate);
++                        }
++#endif
 +                    }
 +                } else
 +#endif
@@ -1521,7 +1572,7 @@ index 76f835a..aa46e3e 100644
              }
  
              if (p_query.WithMeta() && nullptr != m_pMetadata)
-@@ -845,6 +1054,7 @@ namespace SPTAG
+@@ -845,6 +1079,7 @@ namespace SPTAG
                  m_index->SetParameter("HashTableExponent", std::to_string(m_options.m_hashExp));
                  m_index->UpdateIndex();
  
@@ -1529,7 +1580,7 @@ index 76f835a..aa46e3e 100644
                  if (m_options.m_useKV)
                  {
                      if (m_options.m_inPlace) {
-@@ -863,7 +1073,9 @@ namespace SPTAG
+@@ -863,7 +1098,9 @@ namespace SPTAG
                          m_extraSearcher.reset(new ExtraDynamicSearcher<T>(m_options.m_spdkMappingPath.c_str(), m_options.m_dim, m_options.m_postingPageLimit, m_options.m_useDirectIO, m_options.m_latencyLimit, m_options.m_mergeThreshold, true, m_options.m_spdkBatchSize));
                      }  
                  }
@@ -1540,7 +1591,7 @@ index 76f835a..aa46e3e 100644
                      if (m_pQuantizer) {
                          m_extraSearcher.reset(new ExtraStaticSearcher<std::uint8_t>());
                      }
-@@ -1134,5 +1346,3 @@ template class SPTAG::SPANN::Index<Type>; \
+@@ -1134,5 +1371,3 @@ template class SPTAG::SPANN::Index<Type>; \
  
  #include "inc/Core/DefinitionList.h"
  #undef DefineVectorValueType

@@ -30,7 +30,8 @@ elif ! diff -u "$here/static-only.patch" <(git -C "$source" diff HEAD --binary);
     echo 'Unexpected source modifications; use a fresh build directory.' >&2
     exit 1
 fi
-cmake -S "$here" -B "$root/build" -DSPFRESH_SOURCE="$source" -DCMAKE_BUILD_TYPE=Release
+cmake -S "$here" -B "$root/build" -DSPFRESH_SOURCE="$source" -DCMAKE_BUILD_TYPE=Release \
+    -DVORTEX_SPFRESH_POSTING_SWAP_PROBE=OFF
 cmake --build "$root/build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
 ctest --test-dir "$root/build" --output-on-failure
 for stamp in revision patch-sha256 source zstd-library; do

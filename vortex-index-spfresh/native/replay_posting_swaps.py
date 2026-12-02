@@ -22,6 +22,7 @@ MIN_RECALL_HITS = 8
 CPU_SET = [6, 7, 8, 9, 10, 11]
 SWAP_LIMITS = {"weighted_2": 2, "weighted_10": MAX_SWAPS}
 INDEXED_POLICY = "owner_indexed_10"
+NATIVE_INDEXED_POLICY = "native_owner_indexed_10"
 
 
 def union(masks):
@@ -110,55 +111,76 @@ def capture(root, library, plan, rows, dimension):
         ids,
         chars,
     ]
+    probe.measure_indexed.argtypes = [*probe.measure.argtypes[:-1], ids, chars]
     handle, error = pointer(), ct.create_string_buffer(1024)
     assert probe.vortex_spfresh_open(os.fsencode(root), dimension, rows, PAGES, ct.byref(handle), error) == 0, (
         error.value
     )
-    groups = {}
+
+    def search(query, allowed, allowed_size, indexed):
+        hits, scores = (ct.c_int32 * TOP_K)(), (ct.c_float * TOP_K)()
+        counters = (ct.c_int64 * (13 if indexed else 8))()
+        postings = (ct.c_int32 * PROBES)()
+        args = (
+            handle,
+            (ct.c_float * dimension)(*query),
+            dimension,
+            TOP_K,
+            allowed,
+            allowed_size,
+            hits,
+            scores,
+            counters,
+            postings,
+        )
+        if indexed:
+            moves = (ct.c_int32 * (MAX_SWAPS * 2))()
+            status = probe.measure_indexed(*args, moves, error)
+        else:
+            status = probe.measure(*args, error)
+        assert status == 0, error.value
+        leaves, posted, direct, evaluated, refined, pages, member_bytes, owner_bytes = counters[:8]
+        selected = [head for head in postings if head >= 0]
+        assert posted == len(selected) == len(set(selected)) <= PROBES
+        assert evaluated + leaves <= MAX_CHECK
+        sample = {
+            "checked_leaves": leaves,
+            "direct_heads": direct,
+            "head_scores": evaluated,
+            "posting_scores": refined,
+            "posting_pages": pages,
+            "posting_members_bytes": member_bytes,
+            "owner_bytes": owner_bytes,
+            "posting_ids": selected,
+            "hits": [[row, d] for row, d in zip(hits, scores, strict=True) if row >= 0],
+        }
+        if indexed:
+            eligible, visits, duplicate_owners, bitmap_bytes, count = counters[8:]
+            assert eligible in (0, 1) and 0 <= count <= MAX_SWAPS
+            sample.update(
+                swap_eligible=bool(eligible),
+                swap_member_visits=visits,
+                duplicate_owner_visits=duplicate_owners,
+                peak_bitmap_bytes=bitmap_bytes,
+                replacements=[moves[2 * i : 2 * i + 2] for i in range(count)],
+            )
+        return sample
+
+    groups, indexed_groups = {}, {}
     try:
         for group, mask in plan["masks"].items():
             raw = bytes.fromhex(mask) if mask is not None else b""
             allowed = (ct.c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
-            samples = []
+            samples, indexed_samples = [], []
             for query in plan["points"]:
                 assert len(query) == dimension
-                hits, scores = (ct.c_int32 * TOP_K)(), (ct.c_float * TOP_K)()
-                counters, postings = (ct.c_int64 * 8)(), (ct.c_int32 * PROBES)()
-                status = probe.measure(
-                    handle,
-                    (ct.c_float * dimension)(*query),
-                    dimension,
-                    TOP_K,
-                    allowed,
-                    len(raw),
-                    hits,
-                    scores,
-                    counters,
-                    postings,
-                    error,
-                )
-                assert status == 0, error.value
-                leaves, posted, direct, evaluated, refined, pages, member_bytes, owner_bytes = counters
-                selected = [head for head in postings if head >= 0]
-                assert posted == len(selected) == len(set(selected)) <= PROBES
-                assert evaluated + leaves <= MAX_CHECK
-                samples.append(
-                    {
-                        "checked_leaves": leaves,
-                        "direct_heads": direct,
-                        "head_scores": evaluated,
-                        "posting_scores": refined,
-                        "posting_pages": pages,
-                        "posting_members_bytes": member_bytes,
-                        "owner_bytes": owner_bytes,
-                        "posting_ids": selected,
-                        "hits": [[row, d] for row, d in zip(hits, scores, strict=True) if row >= 0],
-                    }
-                )
+                samples.append(search(query, allowed, len(raw), indexed=False))
+                indexed_samples.append(search(query, allowed, len(raw), indexed=True))
             groups[group] = samples
+            indexed_groups[group] = indexed_samples
     finally:
         probe.vortex_spfresh_close(handle)
-    return groups
+    return groups, indexed_groups
 
 
 def recall_counter(scores):
@@ -171,6 +193,11 @@ def recall_counter(scores):
         return (mask & near).bit_count() + min(TOP_K - near_count, (mask & tied).bit_count())
 
     return count
+
+
+def exact_hits(allowed, scores, covered):
+    hits = sorted((int(scores[i]), row) for i, row in enumerate(allowed) if covered & (1 << i))[:TOP_K]
+    return [[row, score] for score, row in hits]
 
 
 def ranked_control(preferred, rank, coverage, posting_counts):
@@ -385,7 +412,7 @@ def summarize(cases, name):
     }
 
 
-def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, posting_counts):
+def evaluate(plan, raw, indexed_raw, head_values, vectors, memberships, pages, placements, posting_counts):
     cases = []
     eligible = 0
     for group, samples in raw.items():
@@ -427,10 +454,7 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
                 owner_visits = int(placements[allowed].sum())
                 assert len(admitted) == sample["direct_heads"]
                 assert [head for head in admitted if posting_counts[head]] == selected
-                expected = sorted((int(row_scores[i]), row) for row, i in ordinal.items() if (1 << i) & reachable)[
-                    :TOP_K
-                ]
-                assert hits == [[row, score] for score, row in expected]
+                assert hits == exact_hits(allowed, row_scores, reachable)
                 assert control_hits == recall(reachable)
 
             control = {
@@ -446,11 +470,18 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
                 **dict.fromkeys(SWAP_LIMITS, control),
                 INDEXED_POLICY: {**control, "peak_bitmap_bytes": 0},
             }
-            if ranked and len(selected) == PROBES:
+            actual = indexed_raw[group][qid]
+            swap_eligible = ranked and len(selected) == PROBES
+            assert swap_eligible == actual["swap_eligible"], (group, qid)
+            duplicates, native_bitmap_bytes = 0, 0
+            if swap_eligible:
                 eligible += 1
                 variants = list(replay_swaps(selected, reachable, membership, coverage, rank))
-                indexed, swaps, visits, bitmap_bytes = replay_owner_indexed(selected, reachable, membership, rank)
-                variants.append((INDEXED_POLICY, indexed, union(coverage[h] for h in indexed), swaps, visits))
+                indexed, indexed_swaps, visits, bitmap_bytes = replay_owner_indexed(
+                    selected, reachable, membership, rank
+                )
+                indexed_coverage = union(coverage[h] for h in indexed)
+                variants.append((INDEXED_POLICY, indexed, indexed_coverage, indexed_swaps, visits))
                 for name, replacement, covered, swaps, visits in variants:
                     assert len(replacement) == len(selected) <= PROBES
                     assert len(swaps) <= MAX_SWAPS and all(pages[head] <= PAGES for head in replacement)
@@ -464,10 +495,39 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
                         "replacements": swaps,
                     }
                 results[INDEXED_POLICY]["peak_bitmap_bytes"] = bitmap_bytes
+                final_order = selected.copy()
+                for old, new in indexed_swaps:
+                    final_order[final_order.index(old)] = new
+                assert actual["posting_ids"] == [h for h in final_order if posting_counts[h]], (group, qid)
+                assert actual["hits"] == exact_hits(allowed, row_scores, indexed_coverage), (group, qid, "hits")
+                if bitmap_bytes:
+                    duplicates = owner_visits - sum(map(len, membership))
+                    native_bitmap_bytes = (len(rank) + 3) * ((len(membership) + 63) // 64) * 8
+            else:
+                assert all(actual[key] == value for key, value in sample.items()), (group, qid)
+            for count in ("head_scores", "checked_leaves", "direct_heads", "owner_bytes", "posting_members_bytes"):
+                assert actual[count] == sample[count], (group, qid, count)
+
             reference = results["weighted_10"]
             optimized = results[INDEXED_POLICY]
+            native_result = {
+                "recall_hits": recall(union(1 << ordinal[row] for row, _ in actual["hits"])),
+                "logical_pages": actual["posting_pages"],
+                "postings": len(actual["posting_ids"]),
+                "member_visits": control["member_visits"] + actual["swap_member_visits"],
+                "swap_member_visits": actual["swap_member_visits"],
+                "duplicate_owner_visits": actual["duplicate_owner_visits"],
+                "peak_bitmap_bytes": actual["peak_bitmap_bytes"],
+                "replacements": actual["replacements"],
+                "posting_ids": actual["posting_ids"],
+                "hits": actual["hits"],
+            }
+            assert native_result["peak_bitmap_bytes"] == native_bitmap_bytes, (group, qid)
+            assert native_result["duplicate_owner_visits"] == duplicates, (group, qid)
+            assert native_result["swap_member_visits"] == optimized["swap_member_visits"] + duplicates, (group, qid)
             for field in ("replacements", "recall_hits", "logical_pages", "postings"):
-                assert optimized[field] == reference[field], (group, qid, field)
+                assert native_result[field] == optimized[field] == reference[field], (group, qid, field)
+            results[NATIVE_INDEXED_POLICY] = native_result
             cases.append(
                 {
                     "group": group,
@@ -481,13 +541,16 @@ def evaluate(plan, raw, head_values, vectors, memberships, pages, placements, po
             )
     assert len(cases) == 408
     targets = [case for case in cases if case["results"]["control"]["recall_hits"] < MIN_RECALL_HITS]
-    summary = {name: summarize(cases, name) for name in ("control", *SWAP_LIMITS, INDEXED_POLICY)}
-    summary[INDEXED_POLICY]["peak_bitmap_bytes"] = max(
-        case["results"][INDEXED_POLICY]["peak_bitmap_bytes"] for case in cases
-    )
-    summary[INDEXED_POLICY]["higher_member_visit_cases"] = sum(
-        case["results"][INDEXED_POLICY]["member_visits"] > case["results"]["weighted_10"]["member_visits"]
-        for case in cases
+    summary = {
+        name: summarize(cases, name) for name in ("control", *SWAP_LIMITS, INDEXED_POLICY, NATIVE_INDEXED_POLICY)
+    }
+    for name in (INDEXED_POLICY, NATIVE_INDEXED_POLICY):
+        summary[name]["peak_bitmap_bytes"] = max(case["results"][name]["peak_bitmap_bytes"] for case in cases)
+        summary[name]["higher_member_visit_cases"] = sum(
+            case["results"][name]["member_visits"] > case["results"]["weighted_10"]["member_visits"] for case in cases
+        )
+    summary[NATIVE_INDEXED_POLICY]["duplicate_owner_visits"] = sum(
+        case["results"][NATIVE_INDEXED_POLICY]["duplicate_owner_visits"] for case in cases
     )
     return {
         "queries": len(cases),
@@ -517,13 +580,14 @@ def main():
     digests = artifact_hashes(args.native_root)
     layout_data = layout(args.native_root)
     _, rows, *_ = layout_data
-    native = capture(args.native_root, args.probe, plan, len(rows), rows.shape[1])
-    report = evaluate(plan, native, *layout_data)
+    native, native_indexed = capture(args.native_root, args.probe, plan, len(rows), rows.shape[1])
+    report = evaluate(plan, native, native_indexed, *layout_data)
     assert digests == artifact_hashes(args.native_root)
     report.update(
         cpu=CPU_SET,
         native_artifact_sha256=digests,
         control_native_sha256=hashlib.sha256((json.dumps(native) + "\n").encode()).hexdigest(),
+        indexed_native_sha256=hashlib.sha256((json.dumps(native_indexed) + "\n").encode()).hexdigest(),
         budgets={
             "head_checks": MAX_CHECK,
             "postings": PROBES,

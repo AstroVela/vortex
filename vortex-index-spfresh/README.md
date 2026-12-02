@@ -522,12 +522,23 @@ demand and invalidates cached gains only for the owners of newly covered
 rows. It checks the ordered replacements, Recall@10, logical pages and
 posting counts against the ten-replacement reference for every query.
 
+The opt-in native probe applies the indexed policy during SPFresh routing.
+It stages the full ranked shortlist, replaces postings using the loaded
+reverse owner table, and admits head hits only after the shortlist is final.
+The existing prepare, read and score path then reads those posting ranges.
+The matrix alternates control and indexed queries on the same open handle.
+It checks the ordered replacements, final posting IDs, ordered hit IDs and
+scores, head check counts and logical pages against the replay for all 408
+queries. The 197 queries outside the full ranked shortlist case reproduce
+the control records.
+
 | Policy | Mean Recall@10 | Below 0.8 | New below 0.8 | Logical posting pages | Member entries visited |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Native control | 0.9801 | 5 | 0 | 88,504 | 1,467,220 |
 | At most 2 weighted replacements | 0.9843 | 3 | 0 | 89,314 | 3,455,348 |
 | At most 10 weighted replacements | 0.9892 | 0 | 0 | 91,607 | 4,479,261 |
 | Owner-indexed, at most 10 | 0.9892 | 0 | 0 | 91,607 | 2,640,638 |
+| Native owner-indexed, at most 10 | 0.9892 | 0 | 0 | 91,607 | 2,640,638 |
 
 Logical pages sum the page counts of the selected postings. The membership
 column counts table entries read by ranked owner admission and coverage
@@ -543,6 +554,9 @@ per query falls from 48,293 to 32,147. Its peak bitmap allocation is
 1,604,096 bytes (1.53 MiB), measured from the allocated buffer in the 4,096-row
 overlap groups. The buffer holds one bitmap per scored head and four reused
 work bitmaps. Each bitmap is padded to a 64-bit word over the matching rows.
+The native probe records the same 1,173,418 replacement member visits on
+this input. Its allocated bitmap buffer peaks at 1,603,584 bytes with one
+bitmap per scored head and three reused work bitmaps.
 
 | Clustered rows and zero-based query | Native Recall@10 | At most 2 | At most 10 |
 | --- | ---: | ---: | ---: |
@@ -560,23 +574,29 @@ distance-and-coverage frontier bounds.
 [Initial two-slot evidence](https://github.com/AstroVela/vortex/blob/f8ec41075eb5af968331af82856ab1e6e605ea70/vortex-index-spfresh/README.md#two-slot-replacements-for-clustered-filters)
 
 The replay requires Python 3.11 or later, NumPy, and the archived native plan
-from the signed input.
+from the signed input. Use a separate `PROBE_BUILD` directory and a pinned
+`SPFRESH_SOURCE` checkout with the current `native/static-only.patch` applied.
 The plan records the ordered `points`, the little-endian hex allow bitmaps in
 `masks` and the `affinity` list. A JSON null mask denotes the unrestricted
 group. Use the matching sealed `native` directory for `NATIVE_ROOT`.
 
 ```sh
-taskset -c 6-11 cmake --build "$VORTEX_SPFRESH_NATIVE" --target spfresh_posting_swap_probe
+taskset -c 6-11 cmake -S vortex-index-spfresh/native -B "$PROBE_BUILD" \
+  -DSPFRESH_SOURCE="$SPFRESH_SOURCE" -DCMAKE_BUILD_TYPE=Release \
+  -DVORTEX_SPFRESH_POSTING_SWAP_PROBE=ON
+taskset -c 6-11 cmake --build "$PROBE_BUILD" --target spfresh_posting_swap_probe
 taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
   --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
-  --probe "$VORTEX_SPFRESH_NATIVE/libspfresh_posting_swap_probe.so" > posting-swap-indexed-matrix.json
+  --probe "$PROBE_BUILD/libspfresh_posting_swap_probe.so" > native-indexed-posting-matrix.json
 ```
 
 The report records per-query recall hits out of ten, logical pages, member
-visits, ordered replacements and the indexed replay's peak bitmap bytes,
-along with the six sealed file digests. Two independent native opens
-produced the same report SHA-256
-`965e05ff6efd257c36c28a93c296a2ff152293d81348abc36736338fb9384021`.
+visits, ordered replacements, bitmap bytes and actual native hits and
+posting IDs, along with the six sealed file digests. Two independent native
+opens produced the same report SHA-256
+`02747b3caaf52629879e9aedd1d08e50fa43c1a18e90984cb1b7159540ada2b8`.
+The indexed native records have SHA-256
+`6978c25c8fa5af4e38e214065f418d1b3dce2ebfde99bc3ff4606db0f7494124`.
 
 ## RaBitQ coarse search and lazy reranking (bundle version 2)
 
