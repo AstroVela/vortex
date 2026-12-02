@@ -27,6 +27,7 @@ use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::FileStatistics;
+use crate::access::ReadGuard;
 use crate::footer::Footer;
 use crate::pruning::can_prune_file_stats;
 use crate::v2::FileStatsLayoutReader;
@@ -48,19 +49,22 @@ pub struct VortexFile {
     metadata: Arc<HashMap<String, ByteBuffer>>,
     /// None id LayoutReader caching is turned off
     layout_reader_cache: Option<OnceLock<Arc<dyn LayoutReader>>>,
+    /// Scope checks for reads that can be served from resident file state.
+    read_guard: Option<ReadGuard>,
 }
 
 fn layout_reader(
     segment_source: Arc<dyn SegmentSource>,
     footer: &Footer,
     session: &VortexSession,
+    read_guard: Option<&ReadGuard>,
 ) -> VortexResult<Arc<dyn LayoutReader>> {
     let root_reader = footer
         .layout()
         // TODO(ngates): we may want to allow the user pass in a name here?
         .new_reader("".into(), segment_source, session, &Default::default())?;
 
-    Ok(if let Some(stats) = footer.statistics().cloned() {
+    let reader: Arc<dyn LayoutReader> = if let Some(stats) = footer.statistics().cloned() {
         Arc::new(FileStatsLayoutReader::new(
             root_reader,
             stats,
@@ -68,6 +72,10 @@ fn layout_reader(
         ))
     } else {
         root_reader
+    };
+    Ok(match read_guard {
+        Some(guard) => guard.layout(reader),
+        None => reader,
     })
 }
 
@@ -84,6 +92,7 @@ impl VortexFile {
             session,
             metadata: Arc::new(HashMap::new()),
             layout_reader_cache: None,
+            read_guard: None,
         }
     }
 
@@ -92,18 +101,18 @@ impl VortexFile {
         self
     }
 
+    pub(crate) fn with_read_guard(mut self, guard: Option<ReadGuard>) -> Self {
+        self.read_guard = guard;
+        self
+    }
+
     /// Enable layout reader caching.
     ///
     /// Repeated calls to [`layout_reader`](Self::layout_reader), [`scan`](Self::scan), and
     /// [`data_source`](Self::data_source) will share the same reader tree.
-    pub fn with_caching(self) -> Self {
-        Self {
-            footer: self.footer,
-            segment_source: self.segment_source,
-            session: self.session,
-            metadata: self.metadata,
-            layout_reader_cache: Some(OnceLock::new()),
-        }
+    pub fn with_caching(mut self) -> Self {
+        self.layout_reader_cache = Some(OnceLock::new());
+        self
     }
 
     /// Returns a reference to the file's footer, which contains metadata and layout information.
@@ -149,7 +158,11 @@ impl VortexFile {
     /// This may spawn a background I/O driver that will exit when the returned segment source
     /// is dropped.
     pub fn segment_source(&self) -> Arc<dyn SegmentSource> {
-        Arc::clone(&self.segment_source)
+        let source = Arc::clone(&self.segment_source);
+        match &self.read_guard {
+            Some(guard) => guard.segments(source),
+            None => source,
+        }
     }
 
     /// Replace the segment source used by this file.
@@ -178,6 +191,7 @@ impl VortexFile {
                 Arc::clone(&self.segment_source),
                 &self.footer,
                 &self.session,
+                self.read_guard.as_ref(),
             ),
             Some(reader) => {
                 // get_or_try_init is unstable
@@ -188,6 +202,7 @@ impl VortexFile {
                         Arc::clone(&self.segment_source),
                         &self.footer,
                         &self.session,
+                        self.read_guard.as_ref(),
                     )?;
                     Ok(if let Err(val) = reader.set(Arc::clone(&inner)) {
                         val

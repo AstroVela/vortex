@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -10,9 +11,12 @@ use futures::stream;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
+use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_metrics::Counter;
 use vortex_metrics::Histogram;
 use vortex_metrics::Label;
@@ -58,6 +62,19 @@ impl CoalesceConfig {
 pub trait VortexReadAt: Send + Sync + 'static {
     /// URI for debugging/logging. Returns `None` for anonymous sources.
     fn uri(&self) -> Option<&Arc<str>> {
+        None
+    }
+
+    /// Live authorization for data served by caches above this source.
+    ///
+    /// Consumers check it before accessing and before returning cached data. Sources with
+    /// authorization also check their own reads. Wrappers must forward this capability.
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        None
+    }
+
+    /// Hard byte limit on a single logical `read_at` call when one is imposed by the source.
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
         None
     }
 
@@ -134,6 +151,37 @@ pub trait VortexReadAt: Send + Sync + 'static {
     }
 }
 
+/// Checks whether a read view still permits access to its immutable object.
+pub type ReadAuthorization = dyn Fn() -> BoxFuture<'static, VortexResult<()>> + Send + Sync;
+
+/// Read a contiguous logical range while respecting the source's single-call limit.
+pub async fn read_at_bounded(
+    reader: &dyn VortexReadAt,
+    offset: u64,
+    length: usize,
+    alignment: Alignment,
+) -> VortexResult<BufferHandle> {
+    let Some(cap) = reader.max_read_size().filter(|cap| length > cap.get()) else {
+        return reader.read_at(offset, length, alignment).await;
+    };
+    offset
+        .checked_add(u64::try_from(length)?)
+        .ok_or_else(|| vortex_err!("Bounded read range overflow"))?;
+    let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
+    let mut position = offset;
+    for part in output.as_mut_slice().chunks_mut(cap.get()) {
+        let buffer = reader
+            .read_at(position, part.len(), Alignment::none())
+            .await?
+            .try_into_host()?
+            .await?;
+        vortex_ensure!(buffer.len() == part.len(), "Short bounded range read");
+        part.copy_from_slice(buffer.as_slice());
+        position += part.len() as u64;
+    }
+    Ok(BufferHandle::new_host(output.freeze()))
+}
+
 pub(crate) fn check_concurrency(max_concurrency: usize) -> VortexResult<()> {
     if max_concurrency == 0 {
         vortex_bail!("Range read concurrency must be positive");
@@ -151,6 +199,14 @@ pub(crate) fn verify_size(expected: u64, actual: u64) -> VortexResult<()> {
 impl<R: VortexReadAt + ?Sized> VortexReadAt for Arc<R> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.as_ref().uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.as_ref().read_authorization()
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.as_ref().max_read_size()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
@@ -354,6 +410,14 @@ impl Drop for InnerMetrics {
 impl<T: VortexReadAt + Clone> VortexReadAt for InstrumentedReadAt<T> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.read.uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.read.read_authorization()
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.read.max_read_size()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

@@ -509,6 +509,8 @@ impl SpFreshIndex {
             .as_ref()
             .is_some_and(|mask| mask.iter().all(|byte| *byte == 0))
         {
+            #[cfg(feature = "tiered-cache")]
+            authorize_scope(self.read_scope.as_ref()).await?;
             return Ok(vec![Vec::new(); queries.len() / self.spec.dimension.get()]);
         }
         let results = raw
@@ -604,6 +606,8 @@ impl VectorIndex for SpFreshIndex {
             self.validate_query(query)?;
         }
         if queries.is_empty() {
+            #[cfg(feature = "tiered-cache")]
+            authorize_scope(self.read_scope.as_ref()).await?;
             return Ok(Vec::new());
         }
         let flat = queries

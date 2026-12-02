@@ -17,6 +17,7 @@ use vortex_array::dtype::FieldMask;
 use vortex_array::expr::BoundExpression;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_io::ReadAuthorization;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -195,6 +196,11 @@ impl RowSplits {
 pub trait LayoutReader: 'static + Send + Sync {
     /// Returns the name of the layout reader for debugging.
     fn name(&self) -> &Arc<str>;
+
+    /// Live authorization for scan paths that can produce results without evaluating this reader.
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        None
+    }
 
     /// Returns this reader as [`Any`] for downcasting by specialized wrappers.
     fn as_any(&self) -> &dyn Any;

@@ -26,6 +26,7 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_io::VortexReadAt;
+use vortex_io::read_at_bounded;
 use vortex_io::runtime::Handle;
 use vortex_io::runtime::JoinOutcome;
 use vortex_layout::segments::SegmentFuture;
@@ -123,6 +124,9 @@ impl FileSegmentSource {
             // Increase max_size to keep the effective payload window consistent.
             let extra = (*max_alignment as u64).saturating_sub(1);
             config.max_size = config.max_size.saturating_add(extra);
+            if let Some(limit) = reader.max_read_size() {
+                config.max_size = config.max_size.min(limit.get() as u64);
+            }
             config
         });
         let concurrency = reader.concurrency();
@@ -153,9 +157,9 @@ impl FileSegmentSource {
                         let Some(reader) = reader.upgrade() else {
                             return;
                         };
-                        let result = reader
-                            .read_at(req.offset(), req.len(), req.alignment())
-                            .await;
+                        let result =
+                            read_at_bounded(reader.as_ref(), req.offset(), req.len(), req.alignment())
+                                .await;
                         let result = result.and_then(|buffer| {
                             if req.len() != buffer.len() {
                                 vortex_bail!(

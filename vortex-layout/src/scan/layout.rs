@@ -112,6 +112,10 @@ impl DataSource for LayoutReaderDataSource {
     }
 
     async fn scan(&self, scan_request: ScanRequest) -> VortexResult<DataSourceScanRef> {
+        let authorize = self.reader.read_authorization();
+        if let Some(authorize) = &authorize {
+            authorize().await?;
+        }
         let total_rows = self.reader.row_count();
         let row_range = scan_request.row_range.unwrap_or(0..total_rows);
 
@@ -130,7 +134,8 @@ impl DataSource for LayoutReaderDataSource {
 
         // If the dtype is an empty struct, and there is no filter, we can return a special
         // length-only scan.
-        if let DType::Struct(fields, Nullability::NonNullable) = &dtype
+        if authorize.is_none()
+            && let DType::Struct(fields, Nullability::NonNullable) = &dtype
             && fields.nfields() == 0
             && filter.is_none()
         {
@@ -150,7 +155,9 @@ impl DataSource for LayoutReaderDataSource {
 
         // Check file-level pruning: if the filter can be proven false for the entire row range
         // using file-level statistics (e.g. via FileStatsLayoutReader), skip the scan entirely.
-        if let Some(filter) = &filter {
+        if authorize.is_none()
+            && let Some(filter) = &filter
+        {
             let mask = Mask::new_true(
                 usize::try_from(row_range.end - row_range.start).unwrap_or(usize::MAX),
             );

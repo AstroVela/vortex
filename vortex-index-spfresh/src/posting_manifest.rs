@@ -121,7 +121,7 @@ impl PostingManifest {
 
     #[cfg(feature = "tiered-cache")]
     pub(crate) fn integrity(&self) -> String {
-        fingerprint(&self.bytes[16..48])
+        fingerprint(digest::digest(&digest::SHA256, &self.bytes).as_ref())
     }
 }
 
@@ -208,6 +208,14 @@ mod tests {
         let directory = artifact("routing", b"directory");
         let bytes: Bytes = seal(input.path(), &object, b"directory")?.into();
         let manifest = PostingManifest::parse(bytes.clone(), &object, &directory)?;
+        #[cfg(feature = "tiered-cache")]
+        {
+            let mut inconsistent_pages = bytes.to_vec();
+            inconsistent_pages[HEADER] ^= 1;
+            let other = PostingManifest::parse(inconsistent_pages.into(), &object, &directory)?;
+            assert_ne!(manifest.integrity(), other.integrity());
+            assert!(other.verify_pages(0, &postings[..PAGE]).is_err());
+        }
         manifest.check_range(PAGE as u64, 7)?;
         manifest.verify_pages(PAGE as u64, &postings[PAGE..])?;
         assert!(manifest.check_range(1, PAGE).is_err());

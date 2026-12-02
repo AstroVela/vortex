@@ -160,6 +160,10 @@ impl Display for Partition {
 }
 
 impl LayoutReader for RowIdxLayoutReader {
+    fn read_authorization(&self) -> Option<Arc<vortex_io::ReadAuthorization>> {
+        self.child.read_authorization()
+    }
+
     fn name(&self) -> &Arc<str> {
         &self.name
     }

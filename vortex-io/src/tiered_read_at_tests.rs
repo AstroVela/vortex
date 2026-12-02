@@ -23,6 +23,17 @@ use super::*;
 
 const BLOCK: usize = 4096;
 
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir()
+}
+
 fn options() -> VortexResult<TieredReadOptions> {
     Ok(TieredReadOptions {
         memory_bytes: 4 * BLOCK,
@@ -41,10 +52,16 @@ struct Origin {
     entered: Arc<Notify>,
     authorized: Arc<AtomicBool>,
     corrupt: AtomicBool,
+    detach: AtomicBool,
+    concurrency: usize,
 }
 
 impl Origin {
     fn new() -> Arc<Self> {
+        Self::with_concurrency(2)
+    }
+
+    fn with_concurrency(concurrency: usize) -> Arc<Self> {
         let bytes: Vec<_> = (0..2 * BLOCK + 17)
             .map(|index| u8::try_from(index % 251).expect("bounded byte"))
             .collect();
@@ -55,6 +72,8 @@ impl Origin {
             entered: Arc::new(Notify::new()),
             authorized: Arc::new(AtomicBool::new(true)),
             corrupt: AtomicBool::new(false),
+            detach: AtomicBool::new(false),
+            concurrency,
         })
     }
 
@@ -102,7 +121,7 @@ impl VortexReadAt for Origin {
     }
 
     fn concurrency(&self) -> usize {
-        2
+        self.concurrency
     }
 
     fn read_at(
@@ -116,7 +135,7 @@ impl VortexReadAt for Origin {
         let gate = self.gate.lock().take();
         self.calls.lock().push((offset, length));
         let started = Arc::clone(&self.entered);
-        async move {
+        let read = async move {
             if let Some(gate) = gate {
                 started.notify_one();
                 gate.await.map_err(|_| vortex_err!("Test origin closed"))?;
@@ -130,15 +149,23 @@ impl VortexReadAt for Origin {
                 ));
             }
             Ok(buffer)
+        };
+        if self.detach.load(Ordering::Acquire) {
+            let task = tokio::spawn(read);
+            return async move {
+                task.await
+                    .map_err(|error| vortex_err!("Fixture origin task: {error}"))?
+            }
+            .boxed();
         }
-        .boxed()
+        read.boxed()
     }
 }
 
 #[tokio::test]
 async fn dropping_cache_retains_the_directory_until_disk_close_finishes() -> VortexResult<()> {
     for cancel_close in [false, true] {
-        let dir = tempfile::tempdir()?;
+        let dir = private_tempdir()?;
         let options = options()?;
         let cache = Arc::new(TieredReadCache::open(dir.path(), options).await?);
         let source = Origin::new();
@@ -188,8 +215,8 @@ async fn dropping_cache_retains_the_directory_until_disk_close_finishes() -> Vor
 
 #[tokio::test]
 async fn invalid_cache_device_path_returns_an_open_error() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("blocks"), b"regular file")?;
+    let dir = private_tempdir()?;
+    std::fs::create_dir(dir.path().join("blocks"))?;
     assert!(TieredReadCache::open(dir.path(), options()?).await.is_err());
     let lock = File::open(dir.path().join("owner.lock"))?;
     lock.try_lock()
@@ -198,8 +225,151 @@ async fn invalid_cache_device_path_returns_an_open_error() -> VortexResult<()> {
 }
 
 #[tokio::test]
+async fn shrinking_disk_capacity_truncates_the_device() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let options = options()?;
+    let mut larger = options;
+    larger.disk_bytes *= 2;
+    let device = dir.path().join("blocks");
+    TieredReadCache::open(dir.path(), larger)
+        .await?
+        .close()
+        .await?;
+    assert_eq!(device.metadata()?.len(), larger.disk_bytes as u64);
+    TieredReadCache::open(dir.path(), options)
+        .await?
+        .close()
+        .await?;
+    assert_eq!(device.metadata()?.len(), options.disk_bytes as u64);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn storage_is_private_and_shared_directories_are_rejected() -> VortexResult<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("new-cache");
+    TieredReadCache::open(&dir, options()?)
+        .await?
+        .close()
+        .await?;
+    assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
+    for path in ["owner.lock", "blocks"] {
+        assert_eq!(
+            dir.join(path).metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+    let reopen = TieredReadCache::open(&dir, options()?).await;
+    assert!(reopen.is_err_and(|error| error.to_string().contains("private to its owner")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_block_does_not_keep_a_larger_origin_allocation_alive() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let owner: Arc<[u8]> = vec![42; 16 * BLOCK].into();
+    let owner_ref = Arc::downgrade(&owner);
+    let size = owner.len() as u64;
+    let source = Arc::new(ByteBuffer::from(Bytes::from_owner(owner)));
+    let reader = cache.reader(
+        TieredObject {
+            access: TieredReadScope::new(
+                "fixture".into(),
+                Arc::new(|| future::ready(Ok(())).boxed()),
+            )?,
+            versioned_uri: "fixture?v=1".into(),
+            integrity: "fixture".into(),
+            size,
+        },
+        source,
+        Arc::new(|_, _| Ok(())),
+    )?;
+    reader.read_at(0, 1, Alignment::none()).await?;
+    drop(reader);
+    assert!(owner_ref.upgrade().is_none());
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn cancelled_read_holds_node_permits_until_source_io_settles() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    config.concurrency = NonZeroUsize::MIN;
+    config.in_flight_bytes = BLOCK;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    let source = Origin::new();
+    source.detach.store(true, Ordering::Release);
+    let reader = source.attach(&cache, "shared", "obj?v=1")?;
+    let (release, gate) = oneshot::channel();
+    *source.gate.lock() = Some(gate);
+    let mut first = reader.read_at(0, 1, Alignment::none());
+    tokio::select! {
+        result = &mut first => vortex_error::vortex_bail!("Finished origin before gate: {result:?}"),
+        () = source.entered.notified() => {}
+    }
+    drop(first);
+    let mut second = reader.read_at(BLOCK as u64, 1, Alignment::none());
+    let pending = tokio::time::timeout(Duration::from_millis(20), &mut second).await;
+    assert!(pending.is_err());
+    assert_eq!(*source.calls.lock(), [(0, BLOCK)]);
+    release
+        .send(())
+        .map_err(|()| vortex_err!("Origin dropped"))?;
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .map_err(|e| vortex_err!("Queued read stalled: {e}"))??;
+    assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn disjoint_cloned_reads_share_the_attached_source_limit() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::with_concurrency(1);
+    let reader = source.attach(&cache, "shared", "obj?v=1")?;
+    let other = reader.clone();
+    let (release, gate) = oneshot::channel();
+    *source.gate.lock() = Some(gate);
+    let mut first = reader.read_at(0, 1, Alignment::none());
+    tokio::select! {
+        result = &mut first => vortex_error::vortex_bail!("Finished origin before gate: {result:?}"),
+        () = source.entered.notified() => {}
+    }
+    let mut second = other.read_at(BLOCK as u64, 1, Alignment::none());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut second)
+            .await
+            .is_err()
+    );
+    assert_eq!(*source.calls.lock(), [(0, BLOCK)]);
+    release
+        .send(())
+        .map_err(|()| vortex_err!("Origin dropped"))?;
+    first.await?;
+    second.await?;
+    assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
+    drop(reader);
+    drop(other);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
 async fn warm_disk_recovers_aligned_ranges_and_isolates_versions_and_scopes() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let source = Origin::new();
     let options = options()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options).await?);
@@ -257,7 +427,7 @@ async fn warm_disk_recovers_aligned_ranges_and_isolates_versions_and_scopes() ->
 
 #[tokio::test]
 async fn cached_blocks_split_origin_ranges() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::new();
     let size = source.bytes.len();
@@ -288,7 +458,7 @@ async fn cached_blocks_split_origin_ranges() -> VortexResult<()> {
 
 #[tokio::test]
 async fn read_many_coalesces_aligned_blocks_and_preserves_request_order() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::new();
     let alignment = Alignment::new(64);
@@ -334,7 +504,7 @@ async fn read_many_coalesces_aligned_blocks_and_preserves_request_order() -> Vor
 
 #[tokio::test]
 async fn corrupt_origin_range_publishes_none_of_its_blocks() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::new();
     let reader = source.attach(&cache, "fixture", "obj?v=1")?;
@@ -353,7 +523,7 @@ async fn corrupt_origin_range_publishes_none_of_its_blocks() -> VortexResult<()>
 
 #[tokio::test]
 async fn corrupt_disk_block_is_replaced_with_verified_bytes() -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let source = Origin::new();
     let options = options()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options).await?);
@@ -395,7 +565,7 @@ async fn corrupt_disk_block_is_replaced_with_verified_bytes() -> VortexResult<()
 #[tokio::test]
 async fn concurrent_block_misses_share_work_and_the_waiter_survives_cancellation()
 -> VortexResult<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::new();
     for (version, cancel_first) in [("obj?v=1", false), ("obj?v=2", true)] {
@@ -413,7 +583,10 @@ async fn concurrent_block_misses_share_work_and_the_waiter_survives_cancellation
         assert_eq!(source.calls.lock()[before..], [(0, 2 * BLOCK)]);
         if cancel_first {
             drop(leader);
-            assert!(release.send(()).is_err());
+            assert!(futures::poll!(&mut follower).is_pending());
+            release
+                .send(())
+                .map_err(|()| vortex_err!("Origin dropped"))?;
         } else {
             release
                 .send(())

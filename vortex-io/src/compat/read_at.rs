@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -10,6 +11,7 @@ use vortex_buffer::Alignment;
 use vortex_error::VortexResult;
 
 use crate::CoalesceConfig;
+use crate::ReadAuthorization;
 use crate::VortexReadAt;
 use crate::compat::Compat;
 
@@ -18,6 +20,17 @@ use crate::compat::Compat;
 impl<R: VortexReadAt> VortexReadAt for Compat<R> {
     fn uri(&self) -> Option<&Arc<str>> {
         self.inner().uri()
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        let authorize = self.inner().read_authorization()?;
+        Some(Arc::new(move || {
+            Compat::new_in_runtime(|| authorize()).boxed()
+        }))
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        self.inner().max_read_size()
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

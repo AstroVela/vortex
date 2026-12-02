@@ -9,6 +9,10 @@ use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -17,7 +21,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use foyer::BlockEngineConfig;
 use foyer::DeviceBuilder;
-use foyer::FsDeviceBuilder;
+use foyer::FileDeviceBuilder;
 use foyer::HybridCache;
 use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
@@ -44,6 +48,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
 use crate::CoalesceConfig;
+use crate::ReadAuthorization;
 use crate::VortexReadAt;
 use crate::compat::Compat;
 use crate::read_at::check_concurrency;
@@ -86,9 +91,6 @@ pub struct TieredObject {
 /// Validates a complete cache block, including a possibly shorter final block.
 pub type BlockVerifier = dyn Fn(u64, &[u8]) -> VortexResult<()> + Send + Sync;
 
-/// Checks that the live read view still permits data access.
-pub type ReadAuthorization = dyn Fn() -> BoxFuture<'static, VortexResult<()>> + Send + Sync;
-
 /// Cache isolation domain and authorization for an individual read view.
 #[derive(Clone)]
 pub struct TieredReadScope {
@@ -123,8 +125,8 @@ impl TieredReadScope {
 pub struct TieredReadCache {
     blocks: BlockCache,
     in_flight: SingleFlight<Vec<u8>, Bytes>,
-    remote_bytes: Semaphore,
-    remote_requests: Semaphore,
+    remote_bytes: Arc<Semaphore>,
+    remote_requests: Arc<Semaphore>,
     options: TieredReadOptions,
     runtime: Handle,
     directory_lock: Option<File>,
@@ -139,7 +141,7 @@ impl std::fmt::Debug for TieredReadCache {
 }
 
 impl TieredReadCache {
-    /// Open an exclusively owned cache directory and recover intact disk entries.
+    /// Open an exclusively owned private cache directory and recover intact disk entries.
     pub async fn open(directory: &Path, options: TieredReadOptions) -> VortexResult<Self> {
         vortex_ensure!(
             options.block_bytes.is_power_of_two()
@@ -163,18 +165,35 @@ impl TieredReadCache {
     }
 
     async fn open_storage(directory: PathBuf, options: TieredReadOptions) -> VortexResult<Self> {
-        tokio::fs::create_dir_all(&directory).await?;
-        let lock = OpenOptions::new()
+        let mut create = tokio::fs::DirBuilder::new();
+        create.recursive(true);
+        #[cfg(unix)]
+        create.mode(0o700);
+        create.create(&directory).await?;
+        #[cfg(unix)]
+        {
+            let entry = tokio::fs::symlink_metadata(&directory).await?;
+            vortex_ensure!(
+                entry.is_dir() && entry.permissions().mode() & 0o077 == 0,
+                "Vortex cache directory must be private to its owner"
+            );
+        }
+        let mut file_options = OpenOptions::new();
+        file_options
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
-            .open(directory.join("owner.lock"))?;
+            .truncate(false);
+        #[cfg(unix)]
+        file_options.mode(0o600);
+        let lock = file_options.open(directory.join("owner.lock"))?;
         lock.try_lock()
             .map_err(|e| vortex_err!("Cannot lock Vortex cache directory: {e}"))?;
-        let blocks_dir = directory.join("blocks");
-        tokio::fs::create_dir_all(&blocks_dir).await?;
-        let device = FsDeviceBuilder::new(blocks_dir)
+        // All storage partitions share this file. Reopening with a smaller capacity also
+        // truncates old regions beyond the requested device size.
+        let device_path = directory.join("blocks");
+        drop(file_options.open(&device_path)?);
+        let device = FileDeviceBuilder::new(device_path)
             .with_capacity(options.disk_bytes)
             .build()
             .map_err(|e| vortex_err!("Cannot open Vortex cache device: {e}"))?;
@@ -202,8 +221,8 @@ impl TieredReadCache {
         Ok(Self {
             blocks,
             in_flight: SingleFlight::new(),
-            remote_bytes: Semaphore::new(options.in_flight_bytes),
-            remote_requests: Semaphore::new(options.concurrency.get()),
+            remote_bytes: Arc::new(Semaphore::new(options.in_flight_bytes)),
+            remote_requests: Arc::new(Semaphore::new(options.concurrency.get())),
             options,
             runtime: Handle::current(),
             directory_lock: Some(lock),
@@ -264,6 +283,11 @@ impl TieredReadCache {
             "vortex-verified://{}",
             base16ct::lower::encode_string(identity.as_ref())
         );
+        let source_limit = self
+            .options
+            .concurrency
+            .get()
+            .min(source.concurrency().max(1));
         Ok(TieredReadAt {
             cache: Arc::clone(self),
             identity,
@@ -271,6 +295,7 @@ impl TieredReadCache {
             size: object.size,
             authorize: object.access.authorize,
             source,
+            source_slots: Arc::new(Semaphore::new(source_limit)),
             verify,
         })
     }
@@ -291,6 +316,7 @@ pub struct TieredReadAt {
     size: u64,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
+    source_slots: Arc<Semaphore>,
     verify: Arc<BlockVerifier>,
 }
 
@@ -395,30 +421,37 @@ impl TieredReadAt {
             .acquire()
             .await
             .map_err(|e| vortex_err!("Vortex tiered source slots: {e}"))?;
-        let _request = self
-            .cache
-            .remote_requests
-            .acquire()
+        let source_slot = Arc::clone(&self.source_slots)
+            .acquire_owned()
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered attachment slots: {e}"))?;
+        let request = Arc::clone(&self.cache.remote_requests)
+            .acquire_owned()
             .await
             .map_err(|e| vortex_err!("Vortex tiered read slots: {e}"))?;
-        let _bytes = self
-            .cache
-            .remote_bytes
-            .acquire_many(u32::try_from(length)?)
+        let bytes = Arc::clone(&self.cache.remote_bytes)
+            .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
-        (self.authorize)().await?;
+        let reader = self.clone();
+        // A source can have I/O that outlives a dropped future (such as a blocking file
+        // read). Once dispatched, keep the permits and the pinned reader until it settles.
         let buffer = self
-            .source
-            .read_at(offset, length, Alignment::none())
-            .await?
-            .try_into_host()?
-            .await?;
+            .cache
+            .runtime
+            .spawn(async move {
+                let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
+                (reader.authorize)().await?;
+                reader
+                    .source
+                    .read_at(offset, length, Alignment::none())
+                    .await?
+                    .try_into_host()?
+                    .await
+            })
+            .await
+            .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
-        if first.block == last.block {
-            (self.verify)(offset, buffer.as_slice())?;
-            return Ok(vec![Bytes::from_owner(buffer)]);
-        }
         requests
             .iter()
             .map(|request| {
@@ -427,7 +460,7 @@ impl TieredReadAt {
                 let end = usize::try_from(range.end - offset)?;
                 let block = &buffer.as_slice()[start..end];
                 (self.verify)(range.start, block)?;
-                // Each cache entry owns its bytes so a surviving block cannot pin a whole batch.
+                // The source may return a slice of a much larger allocation, even for one block.
                 Ok(Bytes::copy_from_slice(block))
             })
             .collect()
@@ -616,6 +649,18 @@ mod tests;
 impl VortexReadAt for TieredReadAt {
     fn uri(&self) -> Option<&Arc<str>> {
         Some(&self.uri)
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        let authorize = Arc::clone(&self.authorize);
+        Some(Arc::new(move || {
+            let authorize = Arc::clone(&authorize);
+            Compat::new(async move { authorize().await }).boxed()
+        }))
+    }
+
+    fn max_read_size(&self) -> Option<NonZeroUsize> {
+        NonZeroUsize::new(self.cache.options.max_range_bytes)
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {

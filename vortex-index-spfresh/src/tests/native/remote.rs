@@ -22,8 +22,16 @@ use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
 use parking_lot::Mutex;
 #[cfg(feature = "tiered-cache")]
+use vortex::scan::ScanRequest;
+#[cfg(feature = "tiered-cache")]
 use vortex_array::VortexSessionExecute;
 use vortex_array::buffer::BufferHandle;
+#[cfg(feature = "tiered-cache")]
+use vortex_array::dtype::Nullability;
+#[cfg(feature = "tiered-cache")]
+use vortex_array::expr::Expression;
+#[cfg(feature = "tiered-cache")]
+use vortex_array::expr::pack;
 #[cfg(feature = "tiered-cache")]
 use vortex_array::stream::ArrayStreamExt;
 use vortex_buffer::Alignment;
@@ -34,6 +42,10 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 #[cfg(feature = "tiered-cache")]
 use vortex_file::OpenOptionsSessionExt;
+#[cfg(feature = "tiered-cache")]
+use vortex_file::multi::MultiFileSession;
+#[cfg(feature = "tiered-cache")]
+use vortex_file::multi::open_cached;
 use vortex_index::Index;
 use vortex_index::IndexArtifact;
 use vortex_index::IndexProvider;
@@ -54,6 +66,10 @@ use vortex_io::tiered_read_at::TieredReadCache;
 use vortex_io::tiered_read_at::TieredReadOptions;
 #[cfg(feature = "tiered-cache")]
 use vortex_io::tiered_read_at::TieredReadScope;
+#[cfg(feature = "tiered-cache")]
+use vortex_layout::layouts::row_idx::row_idx;
+#[cfg(feature = "tiered-cache")]
+use vortex_layout::segments::SegmentId;
 
 use super::Control;
 use super::LIMITS;
@@ -126,11 +142,11 @@ fn cache_options() -> TieredReadOptions {
 }
 
 #[cfg(feature = "tiered-cache")]
-async fn scan_vortex_file_with_same_cache(
+fn cached_vortex_source(
     root: &Path,
     cache: &Arc<TieredReadCache>,
     access: TieredReadScope,
-) -> VortexResult<()> {
+) -> VortexResult<Arc<dyn VortexReadAt>> {
     let expected = ByteBuffer::from(std::fs::read(root.join("29.vortex"))?);
     let origin = Arc::new(expected.clone());
     let identity = TieredObject {
@@ -145,7 +161,7 @@ async fn scan_vortex_file_with_same_cache(
         .into(),
         size: expected.len() as u64,
     };
-    let reader = cache.reader(
+    Ok(Arc::new(cache.reader(
         identity,
         origin,
         Arc::new(move |offset, data| {
@@ -156,9 +172,20 @@ async fn scan_vortex_file_with_same_cache(
             );
             Ok(())
         }),
-    )?;
+    )?))
+}
+
+#[cfg(feature = "tiered-cache")]
+async fn scan_vortex_file_with_same_cache(
+    root: &Path,
+    cache: &Arc<TieredReadCache>,
+    access: TieredReadScope,
+) -> VortexResult<()> {
     let session = session(TokioRuntime::current())?;
-    let file = session.open_options().open(Arc::new(reader)).await?;
+    let file = session
+        .open_options()
+        .open(cached_vortex_source(root, cache, access)?)
+        .await?;
     let ids = (0..128u16).map(|id| 2 * id).collect::<Vec<_>>();
     let array = file.scan()?.into_array_stream()?.read_all().await?;
     vortex_array::assert_arrays_eq!(
@@ -167,6 +194,74 @@ async fn scan_vortex_file_with_same_cache(
         &mut session.create_execution_ctx()
     );
     Ok(())
+}
+
+#[cfg(feature = "tiered-cache")]
+#[tokio::test]
+async fn revoked_view_cannot_reopen_or_scan_cached_vortex_file() -> VortexResult<()> {
+    let root = tempfile::tempdir()?;
+    let session = session(TokioRuntime::current())?.with::<MultiFileSession>();
+    super::snapshot(root.path(), &session).await?;
+    let mut limits = cache_options();
+    limits.max_range_bytes = limits.block_bytes;
+    let cache = Arc::new(TieredReadCache::open(&root.path().join("cache"), limits).await?);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let access = TieredReadScope::new("file-fixture".into(), {
+        let allowed = Arc::clone(&allowed);
+        Arc::new(move || {
+            let result = if allowed.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(vortex_err!("Fixture view revoked"))
+            };
+            futures::future::ready(result).boxed()
+        })
+    })?;
+    let reader = cached_vortex_source(root.path(), &cache, access)?;
+    let file = session
+        .open_options()
+        .with_layout_reader_cache()
+        .open(Arc::clone(&reader))
+        .await?;
+    let opened = open_cached(&session, Arc::clone(&reader), "file", None, &|opts| opts).await?;
+    assert_eq!(opened.row_count(), 128);
+    assert_eq!(
+        file.scan()?.into_array_stream()?.read_all().await?.len(),
+        128
+    );
+    allowed.store(false, Ordering::Release);
+    let reopened = open_cached(&session, reader, "file", None, &|opts| opts).await;
+    let scanned = file.scan()?.into_array_stream()?.read_all().await;
+    let segment = file.segment_source().request(SegmentId::from(0u32)).await;
+    let row_indices = file
+        .scan()?
+        .with_projection(row_idx().bind(file.dtype())?)
+        .into_array_stream()?
+        .read_all()
+        .await;
+    let rows_only = file
+        .data_source()?
+        .scan(ScanRequest {
+            projection: pack(
+                std::iter::empty::<(&str, Expression)>(),
+                Nullability::NonNullable,
+            ),
+            ..ScanRequest::default()
+        })
+        .await;
+    assert_eq!(
+        [
+            reopened.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            scanned.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            segment.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            row_indices.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+            rows_only.is_err_and(|e| e.to_string().contains("Fixture view revoked")),
+        ],
+        [true; 5]
+    );
+    drop(file);
+    drop(opened);
+    close_cache(cache).await
 }
 
 struct PostingQuery<'a> {
@@ -505,6 +600,12 @@ async fn revoked_view_cannot_return_a_head_only_result() -> VortexResult<()> {
     allowed.store(false, Ordering::Release);
     let revoked = trial.search(index.as_ref()).await;
     assert!(revoked.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
+    let batch = index
+        .as_vector()
+        .ok_or_else(|| vortex_err!("Missing vector index"))?
+        .search_batch(&[], trial.opts, trial.filter)
+        .await;
+    assert!(batch.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
     let reopened = trial.open(&provider, &tracer).await;
     assert!(reopened.is_err_and(|error| error.to_string().contains("Fixture view revoked")));
     assert!(tracer.ranges.lock().is_empty());

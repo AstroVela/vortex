@@ -208,8 +208,9 @@ Enable the `tiered-cache` feature and configure `SpFreshProvider::with_posting_c
 to share a node cache across versioned posting reads. Pass a `TieredReadScope`
 with the read view's authorization and sharing domain. Use the same
 `TieredReadCache` with Vortex's file opener for other verified object ranges.
-Give the node an exclusive cache directory and explicit RAM, disk and in-flight
-budgets. The cache shares in-flight blocks across reads and joins adjacent
+Give the node a private, exclusive cache directory and explicit RAM, disk and
+in-flight budgets. A dispatched origin read keeps its permits until the source
+finishes, including when its caller cancels. The cache shares blocks across reads and joins adjacent
 missing blocks into ranges within the same read batch. Each origin GET is at
 most 1 MiB, subject to the configured limits. Every block in a response passes
 verification before the cache publishes any of them.
