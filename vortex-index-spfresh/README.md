@@ -598,6 +598,38 @@ opens produced the same report SHA-256
 The indexed native records have SHA-256
 `6978c25c8fa5af4e38e214065f418d1b3dce2ebfde99bc3ff4606db0f7494124`.
 
+#### Routed posting ranges
+
+Use the same six archived native files and row mapping with `import_bundle`
+at `SPFRESH_FORMAT_VERSION` to produce the routed artifacts. Pass the
+`spfresh` artifact directory as `ROUTED_BUNDLE`. The replay copies the
+verified head files and `native/routing.bin` into a private routing
+directory and opens it with the original posting object's length. The caller
+uses `posting-pages.sha256` to authenticate each page read from the original
+posting object before calling the existing native scorer.
+
+```sh
+taskset -c 6-11 python -I -B vortex-index-spfresh/native/replay_posting_swaps.py \
+  --plan "$NATIVE_PLAN" --native-root "$NATIVE_ROOT" \
+  --probe "$PROBE_BUILD/libspfresh_posting_swap_probe.so" \
+  --routed-bundle "$ROUTED_BUNDLE" > routed-indexed-posting-matrix.json
+```
+
+The routed control and indexed probe reproduce all 408 corresponding native
+records, including hit order, replacements and logical pages. The replay
+checks each range's offset, length, record offset and count in posting order.
+The caller issues one authenticated `pread` per returned range, including
+each occurrence of an overlapping range.
+
+| Routed policy | Range reads | Bytes read | Logical posting pages |
+| --- | ---: | ---: | ---: |
+| Native control | 25,518 | 362,512,384 | 88,504 |
+| Native owner-indexed, at most 10 | 25,518 | 375,222,272 | 91,607 |
+
+The routing and page manifest were derived with the existing Vortex sealing
+logic. Two independent seals and opens produced the same report SHA-256
+`336e8fac4e6a6d6af75345f15bb2ef78e37ab1b90ba94280fd1328dc2e80eac4`.
+
 ## RaBitQ coarse search and lazy reranking (bundle version 2)
 
 The static builder can retain the existing SPFresh BKT navigation and original

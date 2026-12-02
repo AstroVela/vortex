@@ -210,16 +210,39 @@ struct ProbeScope {
     ProbeScope(const ProbeScope &) = delete;
     ProbeScope &operator=(const ProbeScope &) = delete;
 };
+
+template <typename Search>
+int with_posting_swaps(int64_t *metrics, int32_t *replacements, char *error, Search &&search) {
+    try {
+        SwapTrace trace;
+        const Index::RankedPostingProbe probe =
+            [&](const auto &postings, const auto *allowed, const auto &uncovered, const auto &ranked,
+                auto &shortlist) { replace_postings(postings, allowed, uncovered, ranked, shortlist, trace); };
+        const ProbeScope scope(probe);
+        const int status = search();
+        if (status != 0) {
+            return status;
+        }
+        metrics[8] = trace.eligible;
+        metrics[9] = trace.member_visits;
+        metrics[10] = trace.duplicate_owners;
+        metrics[11] = trace.bitmap_bytes;
+        metrics[12] = trace.replacements.size();
+        for (size_t i = 0; i < trace.replacements.size(); ++i) {
+            replacements[i * 2] = trace.replacements[i].first;
+            replacements[i * 2 + 1] = trace.replacements[i].second;
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        std::snprintf(error, 1024, "%s", exception.what());
+    } catch (...) {
+        std::snprintf(error, 1024, "Unknown native posting swap exception");
+    }
+    return -1;
+}
 } // namespace
 
-extern "C" int measure(void *handle, const float *query, uint32_t dimension, uint32_t k,
-                       const uint8_t *mask, uint32_t mask_bytes, int32_t *ids, float *distances,
-                       int64_t *metrics, int32_t *posting_ids, char *error) {
-    const int status = vortex_spfresh_search_filtered(handle, query, dimension, 1, k, max_check, probes,
-                                                       pages, mask, mask_bytes, ids, distances, error);
-    if (status != 0) {
-        return status;
-    }
+extern "C" int measure_results(void *handle, int64_t *metrics, int32_t *posting_ids, char *error) {
     const auto stats = vortex_spfresh_test_workspaces(handle);
     const auto *workspace = static_cast<const SPTAG::SPANN::ExtraWorkSpace *>(stats.postings);
     if (!stats.thread_detached || !workspace || stats.selected_postings > probes ||
@@ -240,34 +263,28 @@ extern "C" int measure(void *handle, const float *query, uint32_t dimension, uin
     return 0;
 }
 
+extern "C" int measure(void *handle, const float *query, uint32_t dimension, uint32_t k,
+                       const uint8_t *mask, uint32_t mask_bytes, int32_t *ids, float *distances,
+                       int64_t *metrics, int32_t *posting_ids, char *error) {
+    const int status = vortex_spfresh_search_filtered(handle, query, dimension, 1, k, max_check, probes,
+                                                       pages, mask, mask_bytes, ids, distances, error);
+    return status == 0 ? measure_results(handle, metrics, posting_ids, error) : status;
+}
+
 extern "C" int measure_indexed(void *handle, const float *query, uint32_t dimension, uint32_t k,
                                const uint8_t *mask, uint32_t mask_bytes, int32_t *ids, float *distances,
                                int64_t *metrics, int32_t *posting_ids, int32_t *replacements, char *error) {
-    try {
-        SwapTrace trace;
-        const Index::RankedPostingProbe probe =
-            [&](const auto &postings, const auto *allowed, const auto &uncovered, const auto &ranked,
-                auto &shortlist) { replace_postings(postings, allowed, uncovered, ranked, shortlist, trace); };
-        const ProbeScope scope(probe);
-        const int status =
-            measure(handle, query, dimension, k, mask, mask_bytes, ids, distances, metrics, posting_ids, error);
-        if (status != 0) {
-            return status;
-        }
-        metrics[8] = trace.eligible;
-        metrics[9] = trace.member_visits;
-        metrics[10] = trace.duplicate_owners;
-        metrics[11] = trace.bitmap_bytes;
-        metrics[12] = trace.replacements.size();
-        for (size_t i = 0; i < trace.replacements.size(); ++i) {
-            replacements[i * 2] = trace.replacements[i].first;
-            replacements[i * 2 + 1] = trace.replacements[i].second;
-        }
-        return 0;
-    } catch (const std::exception &exception) {
-        std::snprintf(error, 1024, "%s", exception.what());
-    } catch (...) {
-        std::snprintf(error, 1024, "Unknown native posting swap exception");
-    }
-    return -1;
+    return with_posting_swaps(metrics, replacements, error, [&] {
+        return measure(handle, query, dimension, k, mask, mask_bytes, ids, distances, metrics, posting_ids, error);
+    });
+}
+
+extern "C" int prepare_indexed(void *handle, const float *query, uint32_t dimension, uint32_t k,
+                               const uint8_t *mask, uint32_t mask_bytes, void **plan,
+                               const SpFreshPostingRange **ranges, uint32_t *range_count, int64_t *metrics,
+                               int32_t *replacements, char *error) {
+    return with_posting_swaps(metrics, replacements, error, [&] {
+        return vortex_spfresh_prepare(handle, query, dimension, k, max_check, probes, pages, mask,
+                                      mask_bytes, plan, ranges, range_count, error);
+    });
 }

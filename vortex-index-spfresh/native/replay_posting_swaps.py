@@ -7,13 +7,16 @@ import ctypes as ct
 import hashlib
 import json
 import os
+import shutil
 import struct
+import tempfile
 from itertools import chain
 from pathlib import Path
 
 import numpy as np
 
 MAX_CHECK = 4096
+PAGE_BYTES = 4096
 PROBES = 64
 PAGES = 12
 MAX_SWAPS = 10
@@ -23,6 +26,19 @@ CPU_SET = [6, 7, 8, 9, 10, 11]
 SWAP_LIMITS = {"weighted_2": 2, "weighted_10": MAX_SWAPS}
 INDEXED_POLICY = "owner_indexed_10"
 NATIVE_INDEXED_POLICY = "native_owner_indexed_10"
+
+
+class PostingRange(ct.Structure):
+    _fields_ = [
+        ("offset", ct.c_uint64),
+        ("length", ct.c_uint32),
+        ("record_offset", ct.c_uint32),
+        ("records", ct.c_uint32),
+    ]
+
+
+class PostingBuffer(ct.Structure):
+    _fields_ = [("data", ct.POINTER(ct.c_uint8)), ("length", ct.c_uint64)]
 
 
 def union(masks):
@@ -61,7 +77,7 @@ def layout(root):
     placed = np.zeros(rows, dtype=bool)
     placements = np.zeros(rows, dtype=np.int32)
     memberships = [set() for _ in range(rows)]
-    pages, posting_counts = [], []
+    pages, posting_counts, extents = [], [], []
     record = np.dtype([("row", "<i4"), ("vector", "<f4", (dimension,))])
 
     def add_rows(head, ids, values):
@@ -79,19 +95,20 @@ def layout(root):
     for head in range(heads):
         add_rows(head, head_rows[head : head + 1], head_values[head : head + 1])
         page, offset, count, stored_pages = struct.unpack_from("<iHiH", data, 16 + head * 12)
-        logical_pages = (offset + count * record.itemsize + 4095) // 4096
+        logical_pages = (offset + count * record.itemsize + PAGE_BYTES - 1) // PAGE_BYTES
         assert page >= 0 and count >= 0 and logical_pages <= stored_pages <= PAGES
         pages.append(logical_pages)
         posting_counts.append(count)
+        start = (header_pages + page) * PAGE_BYTES
+        extents.append([start, logical_pages * PAGE_BYTES, offset, count])
         if count:
-            start = (header_pages + page) * 4096 + offset
-            entries = np.frombuffer(data, record, count, start)
+            entries = np.frombuffer(data, record, count, start + offset)
             add_rows(head, entries["row"], entries["vector"])
     assert placed.all()
-    return head_values.astype(np.int32), vectors, memberships, pages, placements, posting_counts
+    return head_values.astype(np.int32), vectors, memberships, pages, placements, posting_counts, extents
 
 
-def capture(root, library, plan, rows, dimension):
+def capture(root, library, plan, rows, dimension, routed_postings=None):
     probe = ct.CDLL(str(library.resolve()))
     u32, pointer, chars = ct.c_uint32, ct.c_void_p, ct.c_char_p
     ids, values, bytes_ = ct.POINTER(ct.c_int32), ct.POINTER(ct.c_float), ct.POINTER(ct.c_uint8)
@@ -113,28 +130,94 @@ def capture(root, library, plan, rows, dimension):
     ]
     probe.measure_indexed.argtypes = [*probe.measure.argtypes[:-1], ids, chars]
     handle, error = pointer(), ct.create_string_buffer(1024)
-    assert probe.vortex_spfresh_open(os.fsencode(root), dimension, rows, PAGES, ct.byref(handle), error) == 0, (
-        error.value
-    )
+    if routed_postings is None:
+        status = probe.vortex_spfresh_open(os.fsencode(root), dimension, rows, PAGES, ct.byref(handle), error)
+    else:
+        posting_bytes, read_verified = routed_postings
+        probe.vortex_spfresh_open_routed.argtypes = [chars, u32, u32, u32, ct.c_uint64, ct.POINTER(pointer), chars]
+        prepare_outputs = [ct.POINTER(pointer), ct.POINTER(ct.POINTER(PostingRange)), ct.POINTER(u32)]
+        probe.vortex_spfresh_prepare.argtypes = [
+            pointer,
+            values,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            bytes_,
+            u32,
+            *prepare_outputs,
+            chars,
+        ]
+        probe.prepare_indexed.argtypes = [
+            pointer,
+            values,
+            u32,
+            u32,
+            bytes_,
+            u32,
+            *prepare_outputs,
+            ct.POINTER(ct.c_int64),
+            ids,
+            chars,
+        ]
+        probe.vortex_spfresh_score.argtypes = [pointer, ct.POINTER(PostingBuffer), u32, u32, ids, values, chars]
+        probe.vortex_spfresh_free_plan.argtypes = [pointer]
+        probe.vortex_spfresh_free_plan.restype = None
+        probe.measure_results.argtypes = [pointer, ct.POINTER(ct.c_int64), ids, chars]
+        status = probe.vortex_spfresh_open_routed(
+            os.fsencode(root), dimension, rows, PAGES, posting_bytes, ct.byref(handle), error
+        )
+    assert status == 0, error.value
 
     def search(query, allowed, allowed_size, indexed):
         hits, scores = (ct.c_int32 * TOP_K)(), (ct.c_float * TOP_K)()
         counters = (ct.c_int64 * (13 if indexed else 8))()
         postings = (ct.c_int32 * PROBES)()
-        args = (
-            handle,
-            (ct.c_float * dimension)(*query),
-            dimension,
-            TOP_K,
-            allowed,
-            allowed_size,
-            hits,
-            scores,
-            counters,
-            postings,
-        )
-        if indexed:
-            moves = (ct.c_int32 * (MAX_SWAPS * 2))()
+        query_vector = (ct.c_float * dimension)(*query)
+        args = (handle, query_vector, dimension, TOP_K, allowed, allowed_size, hits, scores, counters, postings)
+        moves = (ct.c_int32 * (MAX_SWAPS * 2))() if indexed else None
+        if routed_postings is not None:
+            native_plan, descriptors, count = pointer(), ct.POINTER(PostingRange)(), u32()
+            outputs = (ct.byref(native_plan), ct.byref(descriptors), ct.byref(count))
+            if indexed:
+                status = probe.prepare_indexed(*args[:6], *outputs, counters, moves, error)
+            else:
+                status = probe.vortex_spfresh_prepare(
+                    handle,
+                    query_vector,
+                    dimension,
+                    TOP_K,
+                    MAX_CHECK,
+                    PROBES,
+                    PAGES,
+                    allowed,
+                    allowed_size,
+                    *outputs,
+                    error,
+                )
+            assert status == 0 and native_plan, error.value
+            try:
+                assert count.value <= PROBES and (count.value == 0 or descriptors)
+                posting_ranges = [
+                    [extent.offset, extent.length, extent.record_offset, extent.records]
+                    for extent in (descriptors[: count.value] if count.value else ())
+                ]
+                storage = []
+                for offset, length, record_offset, records in posting_ranges:
+                    assert 0 < length <= PAGES * PAGE_BYTES
+                    assert record_offset % 4 == 0 and 0 < records
+                    assert record_offset + records * (4 + 4 * dimension) <= length
+                    storage.append((ct.c_uint32 * (length // 4)).from_buffer_copy(read_verified(offset, length)))
+                buffers = (PostingBuffer * count.value)(
+                    *(PostingBuffer(ct.cast(buffer, bytes_), ct.sizeof(buffer)) for buffer in storage)
+                )
+                status = probe.vortex_spfresh_score(native_plan, buffers, count, TOP_K, hits, scores, error)
+                assert status == 0, error.value
+                status = probe.measure_results(handle, counters, postings, error)
+            finally:
+                probe.vortex_spfresh_free_plan(native_plan)
+        elif indexed:
             status = probe.measure_indexed(*args, moves, error)
         else:
             status = probe.measure(*args, error)
@@ -164,6 +247,8 @@ def capture(root, library, plan, rows, dimension):
                 peak_bitmap_bytes=bitmap_bytes,
                 replacements=[moves[2 * i : 2 * i + 2] for i in range(count)],
             )
+        if routed_postings is not None:
+            sample["posting_ranges"] = posting_ranges
         return sample
 
     groups, indexed_groups = {}, {}
@@ -181,6 +266,72 @@ def capture(root, library, plan, rows, dimension):
     finally:
         probe.vortex_spfresh_close(handle)
     return groups, indexed_groups
+
+
+def capture_routed(root, bundle, library, plan, rows, dimension, digests):
+    posting_path = root / "postings.bin"
+    manifest = (bundle / "posting-pages.sha256").read_bytes()
+    routing = (bundle / "native" / "routing.bin").read_bytes()
+    routing_digest = hashlib.sha256(routing).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="sealed-route-") as directory, posting_path.open("rb") as posting:
+        routing_root = Path(directory)
+        posting_bytes = os.fstat(posting.fileno()).st_size
+        assert manifest[:80] == struct.pack(
+            "<8sQ32s32s",
+            b"VXSPH001",
+            posting_bytes,
+            bytes.fromhex(digests["postings.bin"]),
+            bytes.fromhex(routing_digest),
+        )
+        assert len(manifest) == 80 + 32 * ((posting_bytes + PAGE_BYTES - 1) // PAGE_BYTES)
+        for name, digest in digests.items():
+            if name == "postings.bin":
+                continue
+            path = routing_root / name
+            shutil.copyfile(bundle / "native" / name, path)
+            with path.open("rb") as file:
+                assert hashlib.file_digest(file, "sha256").hexdigest() == digest
+        (routing_root / "routing.bin").write_bytes(routing)
+
+        def read_verified(offset, length):
+            assert offset % PAGE_BYTES == length % PAGE_BYTES == 0 and offset + length <= posting_bytes
+            data = os.pread(posting.fileno(), length, offset)
+            assert len(data) == length
+            first_hash = 80 + 32 * (offset // PAGE_BYTES)
+            for pos in range(0, length, PAGE_BYTES):
+                digest_start = first_hash + 32 * (pos // PAGE_BYTES)
+                assert (
+                    hashlib.sha256(data[pos : pos + PAGE_BYTES]).digest() == manifest[digest_start : digest_start + 32]
+                ), ("routed posting page checksum mismatch", (offset + pos) // PAGE_BYTES)
+            return data
+
+        routed = capture(routing_root, library, plan, rows, dimension, (posting_bytes, read_verified))
+    return routed, {"routing_sha256": routing_digest, "page_manifest_sha256": hashlib.sha256(manifest).hexdigest()}
+
+
+def summarize_routed(routed, native, extents):
+    report = {}
+    for name, actual, expected in zip(("control", NATIVE_INDEXED_POLICY), routed, native, strict=True):
+        cases = []
+        total_bytes = total_reads = 0
+        for group, samples in actual.items():
+            for query, sample in enumerate(samples):
+                ranges = sample["posting_ranges"]
+                control = expected[group][query]
+                assert {key: value for key, value in sample.items() if key != "posting_ranges"} == control, (
+                    name,
+                    group,
+                    query,
+                )
+                assert ranges == [extents[head] for head in control["posting_ids"]], (name, group, query)
+                read_bytes = sum(extent[1] for extent in ranges)
+                assert read_bytes == control["posting_pages"] * PAGE_BYTES
+                total_bytes += read_bytes
+                total_reads += len(ranges)
+                cases.append({"group": group, "query": query, "posting_ranges": ranges})
+        assert len(cases) == 408
+        report[name] = {"range_reads": total_reads, "bytes_read": total_bytes, "cases": cases}
+    return report
 
 
 def recall_counter(scores):
@@ -574,14 +725,20 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--native-root", type=Path, required=True)
     parser.add_argument("--probe", type=Path, required=True)
+    parser.add_argument("--routed-bundle", type=Path, help="spfresh artifact directory with matching sealed routing")
     args = parser.parse_args()
     plan = json.loads(args.plan.read_text())
     assert sorted(os.sched_getaffinity(0)) == plan["affinity"] == CPU_SET
     digests = artifact_hashes(args.native_root)
-    layout_data = layout(args.native_root)
+    *layout_data, extents = layout(args.native_root)
     _, rows, *_ = layout_data
     native, native_indexed = capture(args.native_root, args.probe, plan, len(rows), rows.shape[1])
     report = evaluate(plan, native, native_indexed, *layout_data)
+    if args.routed_bundle is not None:
+        routed, sealed = capture_routed(
+            args.native_root, args.routed_bundle, args.probe, plan, len(rows), rows.shape[1], digests
+        )
+        report["routed"] = {**sealed, **summarize_routed(routed, (native, native_indexed), extents)}
     assert digests == artifact_hashes(args.native_root)
     report.update(
         cpu=CPU_SET,
