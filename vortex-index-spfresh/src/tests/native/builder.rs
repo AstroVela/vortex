@@ -593,6 +593,14 @@ impl LocalIndexFiles for FailedImport {
         }
         self.store.import_file(path, source)
     }
+    fn validate_materialization(
+        &self,
+        artifacts: &[IndexArtifact],
+        max_bytes: u64,
+    ) -> VortexResult<()> {
+        self.store.validate_materialization(artifacts, max_bytes)
+    }
+
     fn materialize(
         &self,
         artifacts: &[IndexArtifact],

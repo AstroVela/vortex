@@ -185,16 +185,10 @@ impl SpFreshProvider {
         &self,
         metadata: &IndexMetadata,
         local: &dyn LocalIndexFiles,
-        external: Option<&str>,
+        materialized: &[IndexArtifact],
     ) -> VortexResult<Files> {
-        let materialized = metadata
-            .artifacts
-            .iter()
-            .filter(|entry| Some(entry.path.as_str()) != external)
-            .cloned()
-            .collect::<Vec<_>>();
         let lease = local.materialize(
-            &materialized,
+            materialized,
             &self.scratch_root,
             self.limits.max_materialized_bytes,
         )?;
@@ -232,9 +226,9 @@ impl SpFreshProvider {
         metadata: &IndexMetadata,
         local: &dyn LocalIndexFiles,
         posting: &IndexArtifact,
-        external: bool,
+        materialized: &[IndexArtifact],
     ) -> VortexResult<RawRouting> {
-        let files = self.materialize(metadata, local, external.then_some(posting.path.as_str()))?;
+        let files = self.materialize(metadata, local, materialized)?;
         let bundle = files.bundle;
         let root = files.lease.path().join("spfresh/native");
         validate::head_files(&root, bundle)?;
@@ -337,6 +331,12 @@ impl IndexProvider for SpFreshProvider {
         let local = store
             .as_local_files()
             .ok_or_else(|| vortex_err!("SPFresh requires a local-file store"))?;
+        let materialized = metadata
+            .artifacts
+            .iter()
+            .filter(|entry| external.is_none() || entry.path != posting.path)
+            .cloned()
+            .collect::<Vec<_>>();
         let (backend, files) = if raw {
             #[cfg(feature = "tiered-cache")]
             let slot = self.routing_slot(metadata, external.as_deref(), _fixed_bytes);
@@ -347,12 +347,18 @@ impl IndexProvider for SpFreshProvider {
             #[cfg(feature = "tiered-cache")]
             let publish = slot.filter(|_| hit.is_none());
             let routing = match hit {
-                Some(routing) => routing,
-                None => self.load_routing(metadata, local, posting, external.is_some())?,
+                Some(routing) => {
+                    local.validate_materialization(
+                        &materialized,
+                        self.limits.max_materialized_bytes,
+                    )?;
+                    if routing.files.bundle.rows > self.limits.max_rows {
+                        vortex_bail!("SPFresh row count exceeds provider limit");
+                    }
+                    routing
+                }
+                None => self.load_routing(metadata, local, posting, &materialized)?,
             };
-            if routing.files.bundle.rows > self.limits.max_rows {
-                vortex_bail!("SPFresh row count exceeds provider limit");
-            }
             let reader = if let Some(source) = external {
                 if source.size().await? != posting.size {
                     vortex_bail!("Pinned posting object has a different length");
@@ -369,7 +375,7 @@ impl IndexProvider for SpFreshProvider {
             let index = RawIndex::bind(routing.native, reader, posting.size);
             (SearchBackend::Raw(index), routing.files)
         } else {
-            let files = self.materialize(metadata, local, None)?;
+            let files = self.materialize(metadata, local, &materialized)?;
             let bundle = files.bundle;
             let root = files.lease.path().join("spfresh/native");
             validate::native_files(&root, bundle)?;

@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 
+use parking_lot::Mutex;
 use vortex_index::IndexMetadata;
 use vortex_io::VortexReadAt;
 
@@ -86,7 +86,7 @@ impl SpFreshProvider {
 
 impl Slot<'_> {
     pub(super) fn lookup(&self) -> Option<RawRouting> {
-        let guard = self.cache.entry.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.cache.entry.lock();
         let entry = guard.as_ref()?;
         (entry.domain.as_ref() == self.domain
             && entry.uri == self.uri
@@ -107,12 +107,7 @@ impl Slot<'_> {
             routing: routing.clone(),
         };
         // Native teardown and lease cleanup can block. Release the mutex first.
-        let previous = self
-            .cache
-            .entry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(entry);
+        let previous = self.cache.entry.lock().replace(entry);
         drop(previous);
     }
 }

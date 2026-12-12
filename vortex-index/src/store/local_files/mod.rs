@@ -60,19 +60,30 @@ impl LocalIndexFiles for LocalIndexStore {
         })
     }
 
+    fn validate_materialization(
+        &self,
+        artifacts: &[IndexArtifact],
+        max_bytes: u64,
+    ) -> VortexResult<()> {
+        let state = self.state.lock();
+        let State::Sealed(inventory) = &*state else {
+            vortex_bail!("Only a sealed generation can be materialized");
+        };
+        validate_selection(
+            inventory,
+            artifacts,
+            max_bytes,
+            self.limits.max_artifact_bytes,
+        )
+    }
+
     fn materialize(
         &self,
         artifacts: &[IndexArtifact],
         scratch_root: &Path,
         max_bytes: u64,
     ) -> VortexResult<Box<dyn LocalArtifactLease>> {
-        {
-            let state = self.state.lock();
-            let State::Sealed(inventory) = &*state else {
-                vortex_bail!("Only a sealed generation can be materialized");
-            };
-            validate_selection(inventory, artifacts, max_bytes)?;
-        }
+        self.validate_materialization(artifacts, max_bytes)?;
         Ok(Box::new(copy_artifacts(
             &self.artifacts,
             artifacts,
@@ -86,12 +97,16 @@ pub(super) fn validate_selection(
     inventory: &BTreeMap<String, IndexArtifact>,
     artifacts: &[IndexArtifact],
     max_bytes: u64,
+    max_artifact_bytes: usize,
 ) -> VortexResult<()> {
     let mut paths = BTreeSet::new();
     let mut total = 0u64;
     for artifact in artifacts {
         if inventory.get(&artifact.path) != Some(artifact) {
             vortex_bail!("Artifact does not match the generation inventory");
+        }
+        if artifact.size > u64::try_from(max_artifact_bytes)? {
+            vortex_bail!("Artifact exceeds the byte limit: {}", artifact.path);
         }
         if !paths.insert(&artifact.path) {
             vortex_bail!("Duplicate materialization path: {}", artifact.path);

@@ -145,6 +145,14 @@ impl LocalIndexFiles for ObservedStore {
     fn import_file(&self, path: &str, source: &Path) -> VortexResult<IndexArtifact> {
         self.inner.import_file(path, source)
     }
+    fn validate_materialization(
+        &self,
+        artifacts: &[IndexArtifact],
+        max_bytes: u64,
+    ) -> VortexResult<()> {
+        self.inner.validate_materialization(artifacts, max_bytes)
+    }
+
     fn materialize(
         &self,
         artifacts: &[IndexArtifact],

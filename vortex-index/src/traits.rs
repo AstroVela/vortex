@@ -209,6 +209,16 @@ pub trait LocalIndexFiles: Send + Sync {
     /// link the source. Return a size/checksum identity only after durable IO.
     fn import_file(&self, path: &str, source: &Path) -> VortexResult<IndexArtifact>;
 
+    /// Check a selection against the sealed inventory, per-file limits and total
+    /// materialization budget. Reject unknown identities and duplicate paths.
+    /// This does not read files or verify contents. Call before reusing an
+    /// already verified private lease for the same immutable artifacts.
+    fn validate_materialization(
+        &self,
+        artifacts: &[IndexArtifact],
+        max_bytes: u64,
+    ) -> VortexResult<()>;
+
     /// Copy and verify selected artifacts from a sealed generation into a lease.
     ///
     /// Reject unknown identities and duplicate paths. Preserve relative paths

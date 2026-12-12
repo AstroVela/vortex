@@ -18,6 +18,7 @@ use vortex_error::vortex_err;
 use vortex_index::IndexProvider;
 use vortex_index::IndexStore;
 use vortex_index::store::LocalIndexStore;
+use vortex_index::store::LocalStoreLimits;
 use vortex_io::ReadAuthorization;
 use vortex_io::VortexReadAt;
 use vortex_io::runtime::tokio::TokioRuntime;
@@ -157,8 +158,33 @@ async fn reuse_only_verified_routing_and_rebind_each_view() -> VortexResult<()> 
         drop(trial.open(&provider("a", &scope, &tiny)?, &view).await?);
         assert_eq!(leases()?, 0);
     }
+    // A stricter per-file store budget applies equally before and after warmup.
+    let limited_open = || async {
+        let pending = LocalIndexStore::prepare_open(
+            root.join("store"),
+            &control.generation,
+            &control.snapshot,
+            LocalStoreLimits {
+                max_artifact_bytes: 4096,
+                ..LIMITS
+            },
+        )?;
+        let (bound, metadata) =
+            pending.with_external_artifact(posting, Arc::clone(&view.source))?;
+        provider("a", &scope, &routes)?.open(&metadata, bound).await
+    };
+    assert!(
+        limited_open()
+            .await
+            .is_err_and(|e| e.to_string().contains("exceeds the byte limit"))
+    );
     let old_index = trial.open(&provider("a", &scope, &routes)?, &view).await?;
     assert_eq!(leases()?, 1);
+    assert!(
+        limited_open()
+            .await
+            .is_err_and(|e| e.to_string().contains("exceeds the byte limit"))
+    );
     old.store(false, Ordering::Release);
     assert!(trial.search(old_index.as_ref()).await.is_err());
     drop(old_index);

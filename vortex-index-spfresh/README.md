@@ -225,8 +225,11 @@ root alive until the cache and all indexes are gone. The first successful open
 can retain the verified lease, native router, row map and page manifest. A hit
 requires the same scratch path, sharing domain, versioned posting URI and full
 `IndexMetadata` including checksums. It skips the second local copy, file
-verification and native load. It still checks the current limits, posting size
-and live permissions and binds a new posting reader. The cache holds no read
+verification and native load. Both paths check the current store's sealed
+inventory and per-artifact limits, provider budgets, posting size and live
+permissions. Implementations of `LocalIndexFiles` must implement
+`validate_materialization` for this check without copying the files.
+Each open binds a new posting reader. The cache holds no read
 view, authorization, posting reader, query plan or filter.
 
 `SpFreshRoutingCache::new(max_bytes, max_rows)` limits retention to one
