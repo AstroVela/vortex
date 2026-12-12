@@ -165,7 +165,12 @@ impl LocalIndexOpen {
         max_bytes: u64,
     ) -> VortexResult<(Arc<dyn IndexStore>, IndexMetadata)> {
         let inventory = inventory(&self.metadata);
-        validate_selection(&inventory, &self.metadata.artifacts, max_bytes)?;
+        validate_selection(
+            &inventory,
+            &self.metadata.artifacts,
+            max_bytes,
+            self.limits.max_artifact_bytes,
+        )?;
         let lease = copy_artifacts(
             &self.artifacts,
             &self.metadata.artifacts,
@@ -253,6 +258,14 @@ impl LocalIndexFiles for MaterializedStore {
         vortex_bail!("A materialized generation is read-only");
     }
 
+    fn validate_materialization(
+        &self,
+        artifacts: &[IndexArtifact],
+        max_bytes: u64,
+    ) -> VortexResult<()> {
+        self.store.validate_materialization(artifacts, max_bytes)
+    }
+
     fn materialize(
         &self,
         artifacts: &[IndexArtifact],
@@ -264,7 +277,12 @@ impl LocalIndexFiles for MaterializedStore {
             let State::Sealed(inventory) = &*state else {
                 vortex_bail!("Materialized generation must be sealed");
             };
-            validate_selection(inventory, artifacts, max_bytes)?;
+            validate_selection(
+                inventory,
+                artifacts,
+                max_bytes,
+                self.store.limits.max_artifact_bytes,
+            )?;
             artifacts.len() == inventory.len()
         };
         if complete && self.lease.path().parent() == Some(scratch_root) {

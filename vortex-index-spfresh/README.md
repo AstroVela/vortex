@@ -218,6 +218,26 @@ missing blocks into ranges within the same read batch. Each origin GET is at
 most 1 MiB, subject to the configured limits. Every block in a response passes
 verification before the cache publishes any of them.
 
+For repeated external raw v3 opens, a node can additionally share one
+`Arc<SpFreshRoutingCache>` via `SpFreshProvider::with_routing_cache`. Supply
+authoritative sealed metadata on every open and keep the same private scratch
+root alive until the cache and all indexes are gone. The first successful open
+can retain the verified lease, native router, row map and page manifest. A hit
+requires the same scratch path, sharing domain, versioned posting URI and full
+`IndexMetadata` including checksums. It skips the second local copy, file
+verification and native load. Both paths check the current store's sealed
+inventory and per-artifact limits, provider budgets, posting size and live
+permissions. Implementations of `LocalIndexFiles` must implement
+`validate_materialization` for this check without copying the files.
+Each open binds a new posting reader. The cache holds no read
+view, authorization, posting reader, query plan or filter.
+
+`SpFreshRoutingCache::new(max_bytes, max_rows)` limits retention to one
+generation within both the non-posting file budget and the row budget.
+Oversized generations use ordinary verified leases for their active lifetime.
+Concurrent misses may load independently. Active searches keep their leases
+across replacement. Account for these leases and native memory separately.
+
 The bridge constructs configuration internally. It never reads imported INI
 files, an original source directory, external delete maps, SPDK environment
 variables or dynamically named posting shards. Only fixed files exist in the

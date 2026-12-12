@@ -16,7 +16,7 @@ publish = false
 [features]
 default = []
 native = ["vortex-index/range-io", "dep:base16ct", "dep:cc", "dep:sha2", "dep:futures", "dep:tempfile", "dep:tokio", "dep:vortex-array", "dep:vortex-io", "dep:vortex-session", "dep:tracing"]
-tiered-cache = ["native", "vortex-io/tiered-cache"]
+tiered-cache = ["native", "vortex-io/tiered-cache", "dep:parking_lot"]
 
 [dependencies]
 base16ct.workspace = true
@@ -26,6 +26,7 @@ rand_distr.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile = { workspace = true, optional = true }
