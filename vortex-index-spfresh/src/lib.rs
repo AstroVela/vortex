@@ -42,6 +42,8 @@ mod validate;
 pub use provider::SpFreshLimits;
 #[cfg(feature = "native")]
 pub use provider::SpFreshProvider;
+#[cfg(feature = "tiered-cache")]
+pub use provider::SpFreshRoutingCache;
 
 #[cfg(test)]
 mod tests;

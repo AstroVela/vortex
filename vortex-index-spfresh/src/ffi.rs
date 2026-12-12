@@ -108,7 +108,7 @@ pub(crate) struct Native {
 }
 
 pub(crate) struct RawIndex {
-    native: Native,
+    native: Arc<Native>,
     postings: Arc<dyn VortexReadAt>,
     posting_bytes: u64,
 }
@@ -205,6 +205,14 @@ impl Native {
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
         Self::open_handle(root, bundle, None)
     }
+    pub(crate) fn open_routed(
+        root: &Path,
+        bundle: SpFreshBundle,
+        posting_bytes: u64,
+    ) -> VortexResult<Self> {
+        Self::open_handle(root, bundle, Some(posting_bytes))
+    }
+
     fn open_handle(
         root: &Path,
         bundle: SpFreshBundle,
@@ -290,24 +298,23 @@ impl Native {
 }
 
 impl RawIndex {
-    pub(crate) fn open_routed(
-        root: &Path,
-        bundle: SpFreshBundle,
+    pub(crate) fn bind(
+        native: Arc<Native>,
         postings: Arc<dyn VortexReadAt>,
         posting_bytes: u64,
-    ) -> VortexResult<Self> {
-        Ok(Self {
-            native: Native::open_handle(root, bundle, Some(posting_bytes))?,
+    ) -> Self {
+        Self {
+            native,
             postings,
             posting_bytes,
-        })
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn open(root: &Path, bundle: SpFreshBundle) -> VortexResult<Self> {
         let posting_bytes = std::fs::metadata(root.join("postings.bin"))?.len();
         Ok(Self {
-            native: Native::open(root, bundle)?,
+            native: Arc::new(Native::open(root, bundle)?),
             postings: Self::local_postings(root)?,
             posting_bytes,
         })

@@ -114,6 +114,8 @@ use crate::SpFreshLimits;
 use crate::SpFreshProvider;
 
 #[cfg(feature = "tiered-cache")]
+mod routing;
+#[cfg(feature = "tiered-cache")]
 mod static_base;
 
 struct Trace {

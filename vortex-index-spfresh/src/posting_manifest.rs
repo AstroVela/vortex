@@ -64,6 +64,8 @@ pub(crate) fn seal(path: &Path, object: &IndexArtifact, routing: &[u8]) -> Vorte
 pub(crate) struct PostingManifest {
     pub(crate) size: u64,
     bytes: bytes::Bytes,
+    #[cfg(feature = "tiered-cache")]
+    integrity: std::sync::OnceLock<String>,
 }
 
 #[cfg(feature = "native")]
@@ -84,6 +86,8 @@ impl PostingManifest {
         Ok(Self {
             size: object.size,
             bytes,
+            #[cfg(feature = "tiered-cache")]
+            integrity: std::sync::OnceLock::new(),
         })
     }
 
@@ -120,8 +124,9 @@ impl PostingManifest {
     }
 
     #[cfg(feature = "tiered-cache")]
-    pub(crate) fn integrity(&self) -> String {
-        fingerprint(digest::digest(&digest::SHA256, &self.bytes).as_ref())
+    pub(crate) fn integrity(&self) -> &str {
+        self.integrity
+            .get_or_init(|| fingerprint(digest::digest(&digest::SHA256, &self.bytes).as_ref()))
     }
 }
 

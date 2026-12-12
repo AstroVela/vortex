@@ -132,6 +132,12 @@ impl TieredReadScope {
         Ok(Self { domain, authorize })
     }
 
+    /// Return the sharing domain for caches layered above the block cache.
+    /// Matching domains never replace the live authorization check.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
     /// Check the same live authorization used for the scope's byte reads.
     pub async fn authorize(&self) -> VortexResult<()> {
         (self.authorize)().await

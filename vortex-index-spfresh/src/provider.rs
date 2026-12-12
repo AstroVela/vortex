@@ -16,11 +16,13 @@ use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
 use vortex_index::DistanceMetric;
 use vortex_index::Index;
+use vortex_index::IndexArtifact;
 use vortex_index::IndexBuilder;
 use vortex_index::IndexMetadata;
 use vortex_index::IndexProvider;
 use vortex_index::IndexStore;
 use vortex_index::LocalArtifactLease;
+use vortex_index::LocalIndexFiles;
 use vortex_index::RowAddress;
 use vortex_index::RowFilter;
 use vortex_index::SearchHit;
@@ -61,6 +63,26 @@ use crate::rabitq::RaBitQErrorBound;
 use crate::rabitq::SIDECAR;
 use crate::validate;
 
+#[cfg(feature = "tiered-cache")]
+mod routing;
+#[cfg(feature = "tiered-cache")]
+pub use routing::SpFreshRoutingCache;
+
+#[derive(Clone)]
+struct Files {
+    lease: Arc<dyn LocalArtifactLease>,
+    rows: Arc<Vec<RowAddress>>,
+    bundle: SpFreshBundle,
+}
+
+// Both this snapshot and the bound index drop native handles before their file lease.
+#[derive(Clone)]
+struct RawRouting {
+    native: Arc<Native>,
+    manifest: Arc<PostingManifest>,
+    files: Files,
+}
+
 /// Explicit bounds on local copies, mapping and query work, not a total RSS limit.
 #[derive(Debug, Clone, Copy)]
 pub struct SpFreshLimits {
@@ -99,6 +121,8 @@ pub struct SpFreshProvider {
     builder: Option<SpFreshIndexBuilder>,
     #[cfg(feature = "tiered-cache")]
     posting_cache: Option<(Arc<TieredReadCache>, TieredReadScope)>,
+    #[cfg(feature = "tiered-cache")]
+    routing_cache: Option<Arc<SpFreshRoutingCache>>,
 }
 
 impl SpFreshProvider {
@@ -121,6 +145,8 @@ impl SpFreshProvider {
             builder: None,
             #[cfg(feature = "tiered-cache")]
             posting_cache: None,
+            #[cfg(feature = "tiered-cache")]
+            routing_cache: None,
         })
     }
 
@@ -143,6 +169,90 @@ impl SpFreshProvider {
     ) -> Self {
         self.posting_cache = Some((cache, access));
         self
+    }
+
+    /// Reuse sealed v3 routing for external postings configured with
+    /// [`Self::with_posting_cache`]. The caller must supply authoritative sealed
+    /// metadata and keep the private scratch root alive through the cache and
+    /// all returned indexes. Each open still binds the current authorized reader.
+    #[cfg(feature = "tiered-cache")]
+    pub fn with_routing_cache(mut self, cache: Arc<SpFreshRoutingCache>) -> Self {
+        self.routing_cache = Some(cache);
+        self
+    }
+
+    fn materialize(
+        &self,
+        metadata: &IndexMetadata,
+        local: &dyn LocalIndexFiles,
+        external: Option<&str>,
+    ) -> VortexResult<Files> {
+        let materialized = metadata
+            .artifacts
+            .iter()
+            .filter(|entry| Some(entry.path.as_str()) != external)
+            .cloned()
+            .collect::<Vec<_>>();
+        let lease = local.materialize(
+            &materialized,
+            &self.scratch_root,
+            self.limits.max_materialized_bytes,
+        )?;
+        let descriptor: Descriptor =
+            serde_json::from_slice(&fs::read(lease.path().join(DESCRIPTOR))?)
+                .map_err(|err| vortex_err!("SPFresh descriptor: {err}"))?;
+        if descriptor.format_version != metadata.backend_version
+            || descriptor.rabitq.is_some()
+                != (metadata.backend_version == SPFRESH_RABITQ_FORMAT_VERSION)
+            || descriptor.revision != SPFRESH_REVISION
+            || descriptor.value_type != "float32"
+            || descriptor.metric != "squared_l2"
+            || descriptor.snapshot != metadata.snapshot
+            || descriptor.fields != metadata.fields
+            || descriptor.covered_files != metadata.covered_files
+        {
+            vortex_bail!("SPFresh descriptor does not match the native format or metadata binding");
+        }
+        let bundle = descriptor.bundle;
+        bundle.validate()?;
+        if bundle.rows > self.limits.max_rows {
+            vortex_bail!("SPFresh row count exceeds provider limit");
+        }
+        let rows = validate::mapping(&lease.path().join(ROWS), bundle.rows)?;
+        validate_rows(metadata, bundle, &rows)?;
+        Ok(Files {
+            lease: lease.into(),
+            rows: Arc::new(rows),
+            bundle,
+        })
+    }
+
+    fn load_routing(
+        &self,
+        metadata: &IndexMetadata,
+        local: &dyn LocalIndexFiles,
+        posting: &IndexArtifact,
+        external: bool,
+    ) -> VortexResult<RawRouting> {
+        let files = self.materialize(metadata, local, external.then_some(posting.path.as_str()))?;
+        let bundle = files.bundle;
+        let root = files.lease.path().join("spfresh/native");
+        validate::head_files(&root, bundle)?;
+        let routing = metadata
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.path == ROUTING)
+            .ok_or_else(|| vortex_err!("Missing sealed routing artifact"))?;
+        let manifest = PostingManifest::parse(
+            fs::read(files.lease.path().join(HASHES))?.into(),
+            posting,
+            routing,
+        )?;
+        Ok(RawRouting {
+            native: Arc::new(Native::open_routed(&root, bundle, posting.size)?),
+            manifest: Arc::new(manifest),
+            files,
+        })
     }
 
     fn remote_postings(
@@ -223,76 +333,59 @@ impl IndexProvider for SpFreshProvider {
             read_authorization,
         );
         authorize_query(read_authorization.as_ref()).await?;
-        validate_inventory(metadata, self.limits, external.is_some())?;
-        let materialized = metadata
-            .artifacts
-            .iter()
-            .filter(|entry| external.is_none() || entry.path != posting.path)
-            .cloned()
-            .collect::<Vec<_>>();
+        let _fixed_bytes = validate_inventory(metadata, self.limits, external.is_some())?;
         let local = store
             .as_local_files()
             .ok_or_else(|| vortex_err!("SPFresh requires a local-file store"))?;
-        let lease = local.materialize(
-            &materialized,
-            &self.scratch_root,
-            self.limits.max_materialized_bytes,
-        )?;
-        let descriptor: Descriptor =
-            serde_json::from_slice(&fs::read(lease.path().join(DESCRIPTOR))?)
-                .map_err(|err| vortex_err!("SPFresh descriptor: {err}"))?;
-        if descriptor.format_version != metadata.backend_version
-            || descriptor.rabitq.is_some()
-                != (metadata.backend_version == SPFRESH_RABITQ_FORMAT_VERSION)
-            || descriptor.revision != SPFRESH_REVISION
-            || descriptor.value_type != "float32"
-            || descriptor.metric != "squared_l2"
-            || descriptor.snapshot != metadata.snapshot
-            || descriptor.fields != metadata.fields
-            || descriptor.covered_files != metadata.covered_files
-        {
-            vortex_bail!("SPFresh descriptor does not match the native format or metadata binding");
-        }
-        let bundle = descriptor.bundle;
-        bundle.validate()?;
-        if bundle.rows > self.limits.max_rows {
-            vortex_bail!("SPFresh row count exceeds provider limit");
-        }
-        let rows = validate::mapping(&lease.path().join(ROWS), bundle.rows)?;
-        validate_rows(metadata, bundle, &rows)?;
-        let root = lease.path().join("spfresh/native");
-        let backend = if raw {
-            validate::head_files(&root, bundle)?;
-            let routing = metadata
-                .artifacts
-                .iter()
-                .find(|artifact| artifact.path == ROUTING)
-                .ok_or_else(|| vortex_err!("Missing sealed routing artifact"))?;
-            let manifest = PostingManifest::parse(
-                fs::read(lease.path().join(HASHES))?.into(),
-                posting,
-                routing,
-            )?;
+        let (backend, files) = if raw {
+            #[cfg(feature = "tiered-cache")]
+            let slot = self.routing_slot(metadata, external.as_deref(), _fixed_bytes);
+            #[cfg(feature = "tiered-cache")]
+            let hit = slot.as_ref().and_then(routing::Slot::lookup);
+            #[cfg(not(feature = "tiered-cache"))]
+            let hit: Option<RawRouting> = None;
+            #[cfg(feature = "tiered-cache")]
+            let publish = slot.filter(|_| hit.is_none());
+            let routing = match hit {
+                Some(routing) => routing,
+                None => self.load_routing(metadata, local, posting, external.is_some())?,
+            };
+            if routing.files.bundle.rows > self.limits.max_rows {
+                vortex_bail!("SPFresh row count exceeds provider limit");
+            }
             let reader = if let Some(source) = external {
                 if source.size().await? != posting.size {
                     vortex_bail!("Pinned posting object has a different length");
                 }
-                self.remote_postings(source, Arc::new(manifest))?
+                self.remote_postings(source, Arc::clone(&routing.manifest))?
             } else {
-                // LocalArtifactLease has already verified the entire private copy.
-                RawIndex::local_postings(&root)?
+                RawIndex::local_postings(&routing.files.lease.path().join("spfresh/native"))?
             };
-            SearchBackend::Raw(RawIndex::open_routed(&root, bundle, reader, posting.size)?)
-        } else {
-            validate::native_files(&root, bundle)?;
-            SearchBackend::RaBitQ {
-                heads: Native::open(&root, bundle)?,
-                index: QuantizedIndex::open(&root, &lease.path().join(SIDECAR), bundle)?,
+            authorize_query(read_authorization.as_ref()).await?;
+            #[cfg(feature = "tiered-cache")]
+            if let Some(slot) = publish {
+                slot.publish(&routing);
             }
+            let index = RawIndex::bind(routing.native, reader, posting.size);
+            (SearchBackend::Raw(index), routing.files)
+        } else {
+            let files = self.materialize(metadata, local, None)?;
+            let bundle = files.bundle;
+            let root = files.lease.path().join("spfresh/native");
+            validate::native_files(&root, bundle)?;
+            let backend = SearchBackend::RaBitQ {
+                heads: Native::open(&root, bundle)?,
+                index: QuantizedIndex::open(&root, &files.lease.path().join(SIDECAR), bundle)?,
+            };
+            (backend, files)
         };
+        let Files {
+            lease,
+            rows,
+            bundle,
+        } = files;
         let dimension = NonZeroUsize::new(bundle.dimension as usize)
             .ok_or_else(|| vortex_err!("Zero SPFresh dimension"))?;
-        authorize_query(read_authorization.as_ref()).await?;
         Ok(Arc::new(SpFreshIndex {
             backend,
             _lease: lease,
@@ -313,7 +406,7 @@ fn validate_inventory(
     metadata: &IndexMetadata,
     limits: SpFreshLimits,
     external_postings: bool,
-) -> VortexResult<()> {
+) -> VortexResult<u64> {
     let mut expected = NATIVE_FILES
         .iter()
         .map(|name| format!("spfresh/native/{name}"))
@@ -355,7 +448,7 @@ fn validate_inventory(
     if total > limits.max_materialized_bytes {
         vortex_bail!("SPFresh bundle exceeds materialization budget");
     }
-    Ok(())
+    Ok(total)
 }
 
 #[derive(Debug)]
@@ -370,10 +463,10 @@ enum SearchBackend {
 struct SpFreshIndex {
     // Rust drops fields in declaration order: close native IO before releasing files.
     backend: SearchBackend,
-    _lease: Box<dyn LocalArtifactLease>,
+    _lease: Arc<dyn LocalArtifactLease>,
     metadata: IndexMetadata,
     bundle: SpFreshBundle,
-    rows: Vec<RowAddress>,
+    rows: Arc<Vec<RowAddress>>,
     limits: SpFreshLimits,
     read_authorization: Option<Arc<ReadAuthorization>>,
     spec: VectorSpec,
