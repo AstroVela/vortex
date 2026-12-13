@@ -79,7 +79,7 @@ pub struct TieredReadOptions {
     pub memory_bytes: usize,
     /// Capacity of the on-disk cache device.
     pub disk_bytes: usize,
-    /// Aligned unit of source I/O and verification.
+    /// Unit of verification and default cache entry size.
     pub block_bytes: usize,
     /// Maximum number of bytes in outstanding source reads across this cache.
     pub in_flight_bytes: usize,
@@ -288,6 +288,45 @@ impl TieredReadCache {
         source: Arc<dyn VortexReadAt>,
         verify: Arc<BlockVerifier>,
     ) -> VortexResult<TieredReadAt> {
+        self.reader_with_entry_size(object, source, verify, self.options.block_bytes)
+    }
+
+    /// Cache adjacent verification blocks together for a dense, bounded object.
+    ///
+    /// Even a one-byte read can fetch the entire enclosing entry. Use a pinned
+    /// subrange as the source and object when adjacent data must stay unread.
+    /// Entries start at offset zero and the last entry stops at the sealed size.
+    /// Each entry is checked one [verification block](TieredReadOptions::block_bytes)
+    /// at a time on both fills and hits. Different entry sizes never share data.
+    ///
+    /// `entry_bytes` must be a power of two between the verification block size
+    /// and 1 MiB and fit the cache's RAM, in-flight and range budgets. A
+    /// larger entry must fit one source read. The same authorization and
+    /// source requirements apply as for [`Self::reader`].
+    pub fn reader_with_entry_size(
+        self: &Arc<Self>,
+        object: TieredObject,
+        source: Arc<dyn VortexReadAt>,
+        verify: Arc<BlockVerifier>,
+        entry_bytes: usize,
+    ) -> VortexResult<TieredReadAt> {
+        vortex_ensure!(
+            entry_bytes.is_power_of_two()
+                && (self.options.block_bytes..=MAX_BATCH_BYTES).contains(&entry_bytes)
+                && entry_bytes + BLOCK_KEY_BYTES <= self.options.memory_bytes
+                && entry_bytes <= self.options.in_flight_bytes
+                && entry_bytes <= self.options.max_range_bytes,
+            "Invalid tiered cache entry size"
+        );
+        // Grouping is only useful when the origin can supply an entire
+        // entry in one request. Never split or downsize a grouped entry.
+        vortex_ensure!(
+            entry_bytes == self.options.block_bytes
+                || source
+                    .max_read_size()
+                    .is_none_or(|limit| entry_bytes <= limit.get()),
+            "Grouped cache entry exceeds the source read limit"
+        );
         vortex_ensure!(
             !source.uses_tiered_cache(),
             "A tiered cache origin must be an uncached range source"
@@ -309,6 +348,9 @@ impl TieredReadCache {
         }
         hash.update(&object.size.to_le_bytes());
         hash.update(&(self.options.block_bytes as u64).to_le_bytes());
+        if entry_bytes != self.options.block_bytes {
+            hash.update(&(entry_bytes as u64).to_le_bytes());
+        }
         let identity = hash.finish();
         let uri = format!(
             "vortex-verified://{}",
@@ -320,6 +362,7 @@ impl TieredReadCache {
             identity,
             uri: uri.into(),
             size: object.size,
+            entry_bytes,
             authorize,
             source,
             source_slots,
@@ -470,6 +513,9 @@ pub struct TieredReadAt {
     identity: digest::Digest,
     uri: Arc<str>,
     size: u64,
+    // Addressing and single-flight operate on cache entries. Only the
+    // verifier splits them back into the original authenticated blocks.
+    entry_bytes: usize,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
     source_slots: Arc<SourceSlots>,
@@ -491,14 +537,22 @@ impl TieredReadAt {
     }
 
     fn block_range(&self, block: u64) -> Range<u64> {
-        let block_bytes = self.cache.options.block_bytes as u64;
+        let block_bytes = self.entry_bytes as u64;
         let offset = block * block_bytes;
         offset..offset + (self.size - offset).min(block_bytes)
     }
 
+    fn verify_entry(&self, start: u64, data: &[u8]) -> VortexResult<()> {
+        let step = self.cache.options.block_bytes;
+        for (i, bytes) in data.chunks(step).enumerate() {
+            (self.verify)(start + (i * step) as u64, bytes)?;
+        }
+        Ok(())
+    }
+
     fn valid_block(&self, block: u64, data: &[u8]) -> bool {
         let range = self.block_range(block);
-        data.len() as u64 == range.end - range.start && (self.verify)(range.start, data).is_ok()
+        data.len() as u64 == range.end - range.start && self.verify_entry(range.start, data).is_ok()
     }
 
     async fn load_block(
@@ -564,7 +618,7 @@ impl TieredReadAt {
                     .max_read_size()
                     .map_or(u64::MAX, |size| size.get() as u64),
             );
-        (limit / options.block_bytes as u64).max(1)
+        (limit / self.entry_bytes as u64).max(1)
     }
 
     async fn fetch_blocks(
@@ -594,6 +648,8 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
+        let (demand, mut cancelled) = oneshot::channel::<()>();
+        let grouped = self.entry_bytes > self.cache.options.block_bytes;
         let reader = self.clone();
         // A source can have I/O that outlives a dropped future (such as a blocking file
         // read). Once dispatched, keep the permits and the pinned reader until it settles.
@@ -602,14 +658,46 @@ impl TieredReadAt {
             .runtime
             .spawn(async move {
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
-                (reader.authorize)().await?;
-                read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
-                    .await?
-                    .try_into_host()?
+                // Keep the registration even if the cancelled caller drops
+                // the last attachment and immediately reattaches this source.
+                let _attachment = reader.source_slots;
+                // Check on the worker after queueing. Only the check may be
+                // cancelled. Once dispatched, the source owns the permits
+                // until its I/O settles even if the caller disappears.
+                match future::select(&mut cancelled, pin!(async { (reader.authorize)().await }))
                     .await
+                {
+                    Either::Left(_) => return Err(vortex_err!("Tiered read cancelled")),
+                    Either::Right((result, _)) => result?,
+                }
+                vortex_ensure!(
+                    matches!(
+                        cancelled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    "Tiered read cancelled"
+                );
+                let buffer = if !grouped {
+                    read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
+                        .await?
+                } else {
+                    vortex_ensure!(
+                        reader
+                            .source
+                            .max_read_size()
+                            .is_none_or(|limit| length <= limit.get()),
+                        "Grouped cache fill exceeds the source read limit"
+                    );
+                    reader
+                        .source
+                        .read_at(offset, length, Alignment::none())
+                        .await?
+                };
+                buffer.try_into_host()?.await
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
+        drop(demand);
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()
@@ -618,7 +706,7 @@ impl TieredReadAt {
                 let start = usize::try_from(range.start - offset)?;
                 let end = usize::try_from(range.end - offset)?;
                 let block = &buffer.as_slice()[start..end];
-                (self.verify)(range.start, block)?;
+                self.verify_entry(range.start, block)?;
                 // The source may return a slice of a much larger allocation, even for one block.
                 Ok(Bytes::copy_from_slice(block))
             })
@@ -711,17 +799,24 @@ impl TieredReadAt {
             return Ok(ByteBuffer::empty().aligned(alignment));
         }
 
-        let block_bytes = self.cache.options.block_bytes as u64;
+        let block_bytes = self.entry_bytes as u64;
         let first = offset / block_bytes;
         let last = (end - 1) / block_bytes;
         if first == last {
             let data = self.load_window(first..first + 1, slots).await?;
             let start = usize::try_from(offset % block_bytes)?;
+            // A sparse result must not pin a much larger cache entry after eviction.
+            if self.entry_bytes > self.cache.options.block_bytes && length < data[0].len() / 2 {
+                return Ok(ByteBuffer::copy_from_aligned(
+                    &data[0][start..start + length],
+                    alignment,
+                ));
+            }
             return Ok(ByteBuffer::from(data[0].slice(start..start + length)).aligned(alignment));
         }
 
         let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
-        let window_blocks = MAX_BATCH_BYTES / self.cache.options.block_bytes;
+        let window_blocks = MAX_BATCH_BYTES / self.entry_bytes;
         let mut pending = stream::iter((first..=last).step_by(window_blocks))
             .map(|start| async move {
                 let end = (start + window_blocks as u64).min(last + 1);
@@ -744,8 +839,10 @@ impl TieredReadAt {
         Ok(output.freeze())
     }
 
-    fn group_ranges(&self, ordered: &[(usize, Range<u64>)]) -> Vec<(Range<u64>, Range<usize>)> {
-        let block_bytes = self.cache.options.block_bytes as u64;
+    fn group_ranges(
+        ordered: &[(usize, Range<u64>)],
+        block_bytes: u64,
+    ) -> Vec<(Range<u64>, Range<usize>)> {
         let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
         for (position, (_, range)) in ordered.iter().enumerate() {
             if let Some((span, members)) = groups.last_mut() {
@@ -785,7 +882,7 @@ impl TieredReadAt {
 
         let slots = Semaphore::new(concurrency);
         let slots = &slots;
-        let mut pending = stream::iter(self.group_ranges(&ordered))
+        let mut pending = stream::iter(Self::group_ranges(&ordered, self.entry_bytes as u64))
             .map(|(range, members)| async move {
                 let start = range.start;
                 (start, members, self.read(range, alignment, slots).await)
@@ -793,11 +890,35 @@ impl TieredReadAt {
             .buffer_unordered(concurrency);
         while let Some((start, members, result)) = pending.next().await {
             let data = result?;
-            for (ordinal, range) in &ordered[members] {
-                let from = usize::try_from(range.start - start)?;
-                let to = usize::try_from(range.end - start)?;
-                let bytes = data.slice_unaligned(from..to).aligned(alignment);
-                output[*ordinal] = BufferHandle::new_host(bytes);
+            let members = &ordered[members];
+            let mut scatter = |base: u64,
+                               bytes: &ByteBuffer,
+                               ranges: &[(usize, Range<u64>)]|
+             -> VortexResult<()> {
+                for (ordinal, range) in ranges {
+                    let from = usize::try_from(range.start - base)?;
+                    let to = usize::try_from(range.end - base)?;
+                    output[*ordinal] =
+                        BufferHandle::new_host(bytes.slice_unaligned(from..to).aligned(alignment));
+                }
+                Ok(())
+            };
+            if self.entry_bytes == self.cache.options.block_bytes || members.len() == 1 {
+                scatter(start, &data, members)?;
+                continue;
+            }
+            // Verify each entry once per batch. Split sparse output at the
+            // original block boundaries so a few slices do not pin the gaps.
+            for (span, group) in Self::group_ranges(members, self.cache.options.block_bytes as u64)
+            {
+                let from = usize::try_from(span.start - start)?;
+                let to = usize::try_from(span.end - start)?;
+                if to - from < data.len() / 2 {
+                    let compact = ByteBuffer::copy_from_aligned(&data[from..to], alignment);
+                    scatter(span.start, &compact, &members[group])?;
+                } else {
+                    scatter(start, &data, &members[group])?;
+                }
             }
         }
         Ok(output)
