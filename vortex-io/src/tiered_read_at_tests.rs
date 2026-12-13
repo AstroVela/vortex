@@ -22,6 +22,7 @@ use vortex_error::vortex_ensure;
 use vortex_error::vortex_err;
 
 use super::*;
+use crate::read_at::read_at_bounded;
 
 const BLOCK: usize = 4096;
 
@@ -858,6 +859,38 @@ async fn dense_entries_obey_cache_and_source_budgets() -> VortexResult<()> {
     let reader = source.attach_with_entry_size(&cache, "test", "v1", 2 * BLOCK)?;
     reader.read_at(0, 1, Alignment::none()).await?;
     assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn revocation_stops_a_split_fill_before_the_next_origin_call() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::with_limits(1, NonZeroUsize::new(BLOCK));
+    let reader = source.attach_with_entry_size(&cache, "shared", "v1", 2 * BLOCK)?;
+    let (release, gate) = oneshot::channel();
+    *source.gate.lock() = Some(gate);
+    let mut read = reader.read_at(0, 1, Alignment::none());
+    tokio::select! {
+        result = &mut read => vortex_error::vortex_bail!("Completed before revocation: {result:?}"),
+        () = source.entered.notified() => {}
+    }
+    source.authorized.store(false, Ordering::Release);
+    release
+        .send(())
+        .map_err(|()| vortex_err!("Origin dropped"))?;
+    assert!(read.await.is_err_and(|e| e.to_string().contains("revoked")));
+    assert_eq!(*source.calls.lock(), [(0, BLOCK)]);
+    source.authorized.store(true, Ordering::Release);
+    reader.read_at(0, 1, Alignment::none()).await?;
+    assert_eq!(
+        *source.calls.lock(),
+        [(0, BLOCK), (0, BLOCK), (BLOCK as u64, BLOCK)]
+    );
     drop(reader);
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding reader"))?

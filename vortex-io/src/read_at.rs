@@ -194,6 +194,19 @@ pub async fn read_at_bounded(
     length: usize,
     alignment: Alignment,
 ) -> VortexResult<BufferHandle> {
+    read_at_bounded_with_scope(reader, offset, length, alignment, None).await
+}
+
+// The tiered caller authorizes the logical read before entering this function.
+// If the source forces multiple calls, guard each one and the assembled buffer
+// with the same combined scope, including permissions unknown to the origin.
+pub(crate) async fn read_at_bounded_with_scope(
+    reader: &dyn VortexReadAt,
+    offset: u64,
+    length: usize,
+    alignment: Alignment,
+    scope: Option<&ReadAuthorization>,
+) -> VortexResult<BufferHandle> {
     check_read_allocation(length, alignment)?;
     let Some(cap) = reader.max_read_size().filter(|cap| length > cap.get()) else {
         return reader.read_at(offset, length, alignment).await;
@@ -208,6 +221,9 @@ pub async fn read_at_bounded(
     let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
     let mut position = offset;
     for part in output.as_mut_slice().chunks_mut(cap.get()) {
+        if let Some(authorize) = scope {
+            authorize().await?;
+        }
         let buffer = reader
             .read_at(position, part.len(), Alignment::none())
             .await?
@@ -217,7 +233,9 @@ pub async fn read_at_bounded(
         part.copy_from_slice(buffer.as_slice());
         position += part.len() as u64;
     }
-    if let Some(authorize) = reader.read_authorization() {
+    if let Some(authorize) = scope {
+        authorize().await?;
+    } else if let Some(authorize) = reader.read_authorization() {
         authorize().await?;
     }
     Ok(BufferHandle::new_host(output.freeze()))

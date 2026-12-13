@@ -65,7 +65,7 @@ use crate::combine_read_authorization;
 use crate::compat::Compat;
 use crate::read_at::check_concurrency;
 use crate::read_at::check_read_allocation;
-use crate::read_at::read_at_bounded;
+use crate::read_at::read_at_bounded_with_scope;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -647,10 +647,16 @@ impl TieredReadAt {
             .spawn(async move {
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
                 (reader.authorize)().await?;
-                read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
-                    .await?
-                    .try_into_host()?
-                    .await
+                read_at_bounded_with_scope(
+                    reader.source.as_ref(),
+                    offset,
+                    length,
+                    Alignment::none(),
+                    Some(reader.authorize.as_ref()),
+                )
+                .await?
+                .try_into_host()?
+                .await
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
