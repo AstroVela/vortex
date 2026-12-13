@@ -1048,7 +1048,7 @@ async fn parallel_verification_checks_complete_entries_before_publication() -> V
         let corrupt = Arc::clone(&reject);
         let serial = cache.reader_with_entry_size(
             object,
-            origin.clone(),
+            Arc::clone(&origin) as Arc<dyn VortexReadAt>,
             Arc::new(move |at, bytes| {
                 blocks
                     .lock()
