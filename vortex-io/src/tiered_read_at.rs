@@ -648,9 +648,7 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
-        // Recheck after queueing, but on the caller's future. Cancellation
-        // before dispatch must release every permit even if the check stalls.
-        (self.authorize)().await?;
+        let (demand, mut cancelled) = oneshot::channel::<()>();
         let grouped = self.entry_bytes > self.cache.options.block_bytes;
         let reader = self.clone();
         // A source can have I/O that outlives a dropped future (such as a blocking file
@@ -663,6 +661,22 @@ impl TieredReadAt {
                 // Keep the registration even if the cancelled caller drops
                 // the last attachment and immediately reattaches this source.
                 let _attachment = reader.source_slots;
+                // Check on the worker after queueing. Only the check may be
+                // cancelled. Once dispatched, the source owns the permits
+                // until its I/O settles even if the caller disappears.
+                match future::select(&mut cancelled, pin!(async { (reader.authorize)().await }))
+                    .await
+                {
+                    Either::Left(_) => return Err(vortex_err!("Tiered read cancelled")),
+                    Either::Right((result, _)) => result?,
+                }
+                vortex_ensure!(
+                    matches!(
+                        cancelled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    "Tiered read cancelled"
+                );
                 let buffer = if !grouped {
                     read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
                         .await?
@@ -683,6 +697,7 @@ impl TieredReadAt {
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
+        drop(demand);
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()

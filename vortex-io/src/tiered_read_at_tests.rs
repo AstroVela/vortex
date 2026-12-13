@@ -999,3 +999,29 @@ async fn cancelled_pre_dispatch_check_releases_the_source_without_io() -> Vortex
         .close()
         .await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn revoking_a_queued_fill_stops_the_worker_before_dispatch() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::new();
+    let reader = source.attach_with_entry_size(&cache, "shared", "v1", 2 * BLOCK)?;
+    let requests = [BlockRequest {
+        block: 0,
+        key: reader.block_key(0),
+        response: tokio::sync::oneshot::channel().0,
+    }];
+    let slots = Semaphore::new(1);
+    let mut fill = Box::pin(reader.fetch_blocks(&requests, &slots));
+    assert!(futures::poll!(&mut fill).is_pending());
+    assert_eq!(cache.remote_bytes.available_permits(), 0);
+    // No worker can run between the first poll and this revocation.
+    source.authorized.store(false, Ordering::Release);
+    assert!(fill.await.is_err_and(|e| e.to_string().contains("revoked")));
+    assert!(source.calls.lock().is_empty());
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
