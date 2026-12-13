@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -502,8 +503,11 @@ async fn disjoint_reads_share_the_origin_limit_across_attachments() -> VortexRes
     release
         .send(())
         .map_err(|()| vortex_err!("Origin dropped"))?;
+    // Do not poll the first caller until an unrelated read has been served.
+    tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .map_err(|e| vortex_err!("Parked caller blocked the next read: {e}"))??;
     first.await?;
-    second.await?;
     assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
     drop(reader);
     drop(other);
@@ -993,7 +997,18 @@ async fn sparse_ranges_in_the_same_entry_do_not_pin_the_full_entry() -> VortexRe
     };
     let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
     let source = Origin::new();
-    let reader = source.attach_with_entry_size(&cache, "shared", "v1", 4 * BLOCK)?;
+    let (object, verify) = source.attachment("shared", "v1")?;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&checks);
+    let reader = cache.reader_with_entry_size(
+        object,
+        Arc::clone(&source) as Arc<dyn VortexReadAt>,
+        Arc::new(move |at, bytes| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            verify(at, bytes)
+        }),
+        4 * BLOCK,
+    )?;
     let data = Bytes::copy_from_slice(source.bytes.as_slice());
     cache.blocks.insert(reader.block_key(0), data.clone());
     let last = data.len() - 1;
@@ -1005,6 +1020,7 @@ async fn sparse_ranges_in_the_same_entry_do_not_pin_the_full_entry() -> VortexRe
         assert_eq!(bytes.as_slice(), &data[at..=at]);
         assert_ne!(bytes.as_slice().as_ptr(), data[at..].as_ptr());
     }
+    assert_eq!(checks.load(Ordering::Relaxed), data.len().div_ceil(BLOCK));
     assert!(source.calls.lock().is_empty());
     drop(reader);
     Arc::into_inner(cache)

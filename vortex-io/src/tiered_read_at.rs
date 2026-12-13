@@ -47,6 +47,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
@@ -65,7 +66,7 @@ use crate::combine_read_authorization;
 use crate::compat::Compat;
 use crate::read_at::check_concurrency;
 use crate::read_at::check_read_allocation;
-use crate::read_at::read_at_bounded_with;
+use crate::read_at::read_at_bounded_with_scope;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -638,40 +639,50 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
-        // Only dispatched I/O can outlive the caller. Waiting for authorization
-        // and advancing to the next source part stay on the caller's future.
-        let permits = Arc::new((source_slot, request, bytes));
-        (self.authorize)().await?;
-        let buffer = read_at_bounded_with(
-            self.source.as_ref(),
-            offset,
-            length,
-            Alignment::none(),
-            Some((self.size, self.authorize.as_ref())),
-            |at, len, alignment| {
-                let permits = Arc::clone(&permits);
-                let reader = self.clone();
-                let runtime = &self.cache.runtime;
-                let read = {
-                    let _guard = runtime.enter();
-                    reader.source.read_at(at, len, alignment)
+        // The task owns the permits so a parked caller cannot block another
+        // reader once the source work settles. Cancellation interrupts checks
+        // between parts, but never abandons already dispatched source I/O.
+        let reader = self.clone();
+        let (demand, cancelled) = watch::channel(());
+        let buffer = self
+            .cache
+            .runtime
+            .spawn(async move {
+                let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
+                let authorize = reader.authorize;
+                let check = move || {
+                    let authorize = Arc::clone(&authorize);
+                    let mut cancelled = cancelled.clone();
+                    async move {
+                        match future::select(
+                            pin!(cancelled.changed()),
+                            pin!(async { authorize().await }),
+                        )
+                        .await
+                        {
+                            Either::Left(_) => return Err(vortex_err!("Tiered read cancelled")),
+                            Either::Right((result, _)) => result?,
+                        }
+                        vortex_ensure!(cancelled.has_changed().is_ok(), "Tiered read cancelled");
+                        Ok(())
+                    }
+                    .boxed()
                 };
-                let task = runtime.spawn(async move {
-                    // A blocking source may still be using its reader and budget
-                    // after cancellation. Keep both until this part settles.
-                    let (_reader, _permits) = (reader, permits);
-                    let bytes = read.await?.try_into_host()?.await?;
-                    Ok(BufferHandle::new_host(bytes))
-                });
-                async move {
-                    task.await
-                        .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))?
-                }
-            },
-        )
-        .await?
-        .try_into_host()?
-        .await?;
+                check().await?;
+                read_at_bounded_with_scope(
+                    reader.source.as_ref(),
+                    offset,
+                    length,
+                    Alignment::none(),
+                    Some((reader.size, &check)),
+                )
+                .await?
+                .try_into_host()?
+                .await
+            })
+            .await
+            .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
+        drop(demand);
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()
@@ -813,10 +824,10 @@ impl TieredReadAt {
         Ok(output.freeze())
     }
 
-    fn group_ranges(&self, ordered: &[(usize, Range<u64>)]) -> Vec<(Range<u64>, Range<usize>)> {
-        // Keep sparse members separate even when they hit the same cache
-        // entry. Otherwise their returned slices retain the gaps between them.
-        let block_bytes = self.cache.options.block_bytes as u64;
+    fn group_ranges(
+        ordered: &[(usize, Range<u64>)],
+        block_bytes: u64,
+    ) -> Vec<(Range<u64>, Range<usize>)> {
         let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
         for (position, (_, range)) in ordered.iter().enumerate() {
             if let Some((span, members)) = groups.last_mut() {
@@ -856,7 +867,7 @@ impl TieredReadAt {
 
         let slots = Semaphore::new(concurrency);
         let slots = &slots;
-        let mut pending = stream::iter(self.group_ranges(&ordered))
+        let mut pending = stream::iter(Self::group_ranges(&ordered, self.entry_bytes as u64))
             .map(|(range, members)| async move {
                 let start = range.start;
                 (start, members, self.read(range, alignment, slots).await)
@@ -864,11 +875,35 @@ impl TieredReadAt {
             .buffer_unordered(concurrency);
         while let Some((start, members, result)) = pending.next().await {
             let data = result?;
-            for (ordinal, range) in &ordered[members] {
-                let from = usize::try_from(range.start - start)?;
-                let to = usize::try_from(range.end - start)?;
-                let bytes = data.slice_unaligned(from..to).aligned(alignment);
-                output[*ordinal] = BufferHandle::new_host(bytes);
+            let members = &ordered[members];
+            let mut scatter = |base: u64,
+                               bytes: &ByteBuffer,
+                               ranges: &[(usize, Range<u64>)]|
+             -> VortexResult<()> {
+                for (ordinal, range) in ranges {
+                    let from = usize::try_from(range.start - base)?;
+                    let to = usize::try_from(range.end - base)?;
+                    output[*ordinal] =
+                        BufferHandle::new_host(bytes.slice_unaligned(from..to).aligned(alignment));
+                }
+                Ok(())
+            };
+            if self.entry_bytes == self.cache.options.block_bytes || members.len() == 1 {
+                scatter(start, &data, members)?;
+                continue;
+            }
+            // Verify each entry once per batch. Split sparse output at the
+            // original block boundaries so a few slices do not pin the gaps.
+            for (span, group) in Self::group_ranges(members, self.cache.options.block_bytes as u64)
+            {
+                let from = usize::try_from(span.start - start)?;
+                let to = usize::try_from(span.end - start)?;
+                if to - from < data.len() / 2 {
+                    let compact = ByteBuffer::copy_from_aligned(&data[from..to], alignment);
+                    scatter(span.start, &compact, &members[group])?;
+                } else {
+                    scatter(start, &data, &members[group])?;
+                }
             }
         }
         Ok(output)
