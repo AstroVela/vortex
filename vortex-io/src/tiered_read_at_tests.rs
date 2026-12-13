@@ -86,9 +86,34 @@ impl Origin {
         scope: &'static str,
         version: &'static str,
     ) -> VortexResult<TieredReadAt> {
+        let (object, verify) = self.attachment(scope, version)?;
+        cache.reader(object, Arc::clone(self) as Arc<dyn VortexReadAt>, verify)
+    }
+
+    fn attach_with_entry_size(
+        self: &Arc<Self>,
+        cache: &Arc<TieredReadCache>,
+        scope: &'static str,
+        version: &'static str,
+        entry_bytes: usize,
+    ) -> VortexResult<TieredReadAt> {
+        let (object, verify) = self.attachment(scope, version)?;
+        cache.reader_with_entry_size(
+            object,
+            Arc::clone(self) as Arc<dyn VortexReadAt>,
+            verify,
+            entry_bytes,
+        )
+    }
+
+    fn attachment(
+        &self,
+        scope: &'static str,
+        version: &'static str,
+    ) -> VortexResult<(TieredObject, Arc<BlockVerifier>)> {
         let expected = self.bytes.clone();
         let authorized = Arc::clone(&self.authorized);
-        cache.reader(
+        Ok((
             TieredObject {
                 access: TieredReadScope::new(
                     scope.into(),
@@ -105,16 +130,20 @@ impl Origin {
                 integrity: "test-content".into(),
                 size: self.bytes.len() as u64,
             },
-            Arc::clone(self) as Arc<dyn VortexReadAt>,
             Arc::new(move |offset, data| {
                 let offset = usize::try_from(offset)?;
+                vortex_ensure!(
+                    offset % BLOCK == 0
+                        && data.len() == BLOCK.min(expected.len().saturating_sub(offset)),
+                    "Unexpected verification boundary"
+                );
                 vortex_ensure!(
                     expected.as_slice().get(offset..offset + data.len()) == Some(data),
                     "Unexpected verified block bytes"
                 );
                 Ok(())
             }),
-        )
+        ))
     }
 }
 
@@ -719,6 +748,119 @@ async fn concurrent_block_misses_share_work_and_the_waiter_survives_cancellation
     }
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding cached reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn dense_entries_verify_each_block_and_recover_the_short_tail() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let source = Origin::with_concurrency(1);
+    let config = options()?;
+    let end = 2 * BLOCK;
+    for restart in [false, true] {
+        let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+        let reader = source.attach_with_entry_size(&cache, "shared", "v1", end)?;
+        let fine = source.attach(&cache, "shared", "v1")?;
+        assert_ne!(reader.uri(), fine.uri());
+        let ranges = vec![
+            (end as u64 + 3, 4),
+            (BLOCK as u64 - 2, 7),
+            (end as u64 - 1, 18),
+        ];
+        let buffers = reader
+            .read_many(ranges.clone(), Alignment::new(64), 1)
+            .await?;
+        for (buffer, (offset, len)) in buffers.into_iter().zip(ranges) {
+            let start = usize::try_from(offset)?;
+            assert!(buffer.is_aligned_to(Alignment::new(64)));
+            assert_eq!(
+                buffer.try_into_host()?.await?.as_slice(),
+                &source.bytes[start..start + len]
+            );
+        }
+        if restart {
+            assert!(source.calls.lock().is_empty());
+            source.authorized.store(false, Ordering::Release);
+            assert!(reader.read_at(0, 1, Alignment::none()).await.is_err());
+            source.authorized.store(true, Ordering::Release);
+            fine.read_at(0, 1, Alignment::none()).await?;
+            assert_eq!(*source.calls.lock(), [(0, BLOCK)]);
+        } else {
+            assert_eq!(*source.calls.lock(), [(0, end), (end as u64, 17)]);
+            source.calls.lock().clear();
+        }
+        drop((reader, fine));
+        Arc::into_inner(cache)
+            .ok_or_else(|| vortex_err!("Outstanding reader"))?
+            .close()
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dense_entry_rejects_corruption_outside_the_requested_slice() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::new();
+    let reader = source.attach_with_entry_size(&cache, "shared", "v1", 2 * BLOCK)?;
+    source.corrupt.store(true, Ordering::Release);
+    let result = reader.read_at(0, 1, Alignment::none()).await;
+    assert!(result.is_err_and(|error| error.to_string().contains("Unexpected verified block")));
+    source.corrupt.store(false, Ordering::Release);
+    reader.read_at(0, 1, Alignment::none()).await?;
+    let mut bad = source.bytes.as_slice()[..2 * BLOCK].to_vec();
+    bad[BLOCK] ^= 1;
+    cache.blocks.insert(reader.block_key(0), Bytes::from(bad));
+    reader.read_at(0, 1, Alignment::none()).await?;
+    reader.read_at(BLOCK as u64, 1, Alignment::none()).await?;
+    assert_eq!(*source.calls.lock(), [(0, 2 * BLOCK); 3]);
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn dense_entries_obey_cache_and_source_budgets() -> VortexResult<()> {
+    let source = Origin::with_limits(1, NonZeroUsize::new(BLOCK));
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    for budget in ["memory", "flight", "range"] {
+        let mut small = config;
+        match budget {
+            "memory" => small.memory_bytes = 2 * BLOCK,
+            "flight" => small.in_flight_bytes = BLOCK,
+            _ => small.max_range_bytes = BLOCK,
+        }
+        let cache = Arc::new(TieredReadCache::open(dir.path(), small).await?);
+        assert!(
+            source
+                .attach_with_entry_size(&cache, "test", "v1", 2 * BLOCK)
+                .is_err()
+        );
+        Arc::into_inner(cache)
+            .ok_or_else(|| vortex_err!("Outstanding reader"))?
+            .close()
+            .await?;
+    }
+    config.in_flight_bytes = 4 * BLOCK;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    for invalid in [0, BLOCK / 2, BLOCK + 1, 3 * BLOCK, usize::MAX] {
+        assert!(
+            source
+                .attach_with_entry_size(&cache, "test", "v1", invalid)
+                .is_err()
+        );
+    }
+    let reader = source.attach_with_entry_size(&cache, "test", "v1", 2 * BLOCK)?;
+    reader.read_at(0, 1, Alignment::none()).await?;
+    assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
         .close()
         .await
 }

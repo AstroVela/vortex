@@ -79,7 +79,7 @@ pub struct TieredReadOptions {
     pub memory_bytes: usize,
     /// Capacity of the on-disk cache device.
     pub disk_bytes: usize,
-    /// Aligned unit of source I/O and verification.
+    /// Unit of verification and default cache entry size.
     pub block_bytes: usize,
     /// Maximum number of bytes in outstanding source reads across this cache.
     pub in_flight_bytes: usize,
@@ -288,6 +288,35 @@ impl TieredReadCache {
         source: Arc<dyn VortexReadAt>,
         verify: Arc<BlockVerifier>,
     ) -> VortexResult<TieredReadAt> {
+        self.reader_with_entry_size(object, source, verify, self.options.block_bytes)
+    }
+
+    /// Cache adjacent verification blocks together for a dense, bounded object.
+    ///
+    /// Even a one-byte read can fetch the entire enclosing entry. Use a pinned
+    /// subrange as the source and object when adjacent data must stay unread.
+    /// Entries start at offset zero and the last entry stops at the sealed size.
+    /// Each entry is checked one [verification block](TieredReadOptions::block_bytes)
+    /// at a time on both fills and hits. Different entry sizes never share data.
+    ///
+    /// `entry_bytes` must be a power of two between the verification block size
+    /// and 1 MiB and fit the cache's RAM, in-flight and range budgets. The same
+    /// authorization and source requirements apply as for [`Self::reader`].
+    pub fn reader_with_entry_size(
+        self: &Arc<Self>,
+        object: TieredObject,
+        source: Arc<dyn VortexReadAt>,
+        verify: Arc<BlockVerifier>,
+        entry_bytes: usize,
+    ) -> VortexResult<TieredReadAt> {
+        vortex_ensure!(
+            entry_bytes.is_power_of_two()
+                && (self.options.block_bytes..=MAX_BATCH_BYTES).contains(&entry_bytes)
+                && entry_bytes + BLOCK_KEY_BYTES <= self.options.memory_bytes
+                && entry_bytes <= self.options.in_flight_bytes
+                && entry_bytes <= self.options.max_range_bytes,
+            "Invalid tiered cache entry size"
+        );
         vortex_ensure!(
             !source.uses_tiered_cache(),
             "A tiered cache origin must be an uncached range source"
@@ -309,6 +338,9 @@ impl TieredReadCache {
         }
         hash.update(&object.size.to_le_bytes());
         hash.update(&(self.options.block_bytes as u64).to_le_bytes());
+        if entry_bytes != self.options.block_bytes {
+            hash.update(&(entry_bytes as u64).to_le_bytes());
+        }
         let identity = hash.finish();
         let uri = format!(
             "vortex-verified://{}",
@@ -320,6 +352,7 @@ impl TieredReadCache {
             identity,
             uri: uri.into(),
             size: object.size,
+            entry_bytes,
             authorize,
             source,
             source_slots,
@@ -470,6 +503,9 @@ pub struct TieredReadAt {
     identity: digest::Digest,
     uri: Arc<str>,
     size: u64,
+    // Addressing and single-flight operate on cache entries. Only the
+    // verifier splits them back into the original authenticated blocks.
+    entry_bytes: usize,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
     source_slots: Arc<SourceSlots>,
@@ -491,14 +527,22 @@ impl TieredReadAt {
     }
 
     fn block_range(&self, block: u64) -> Range<u64> {
-        let block_bytes = self.cache.options.block_bytes as u64;
+        let block_bytes = self.entry_bytes as u64;
         let offset = block * block_bytes;
         offset..offset + (self.size - offset).min(block_bytes)
     }
 
+    fn verify_entry(&self, start: u64, data: &[u8]) -> VortexResult<()> {
+        let step = self.cache.options.block_bytes;
+        for (i, bytes) in data.chunks(step).enumerate() {
+            (self.verify)(start + (i * step) as u64, bytes)?;
+        }
+        Ok(())
+    }
+
     fn valid_block(&self, block: u64, data: &[u8]) -> bool {
         let range = self.block_range(block);
-        data.len() as u64 == range.end - range.start && (self.verify)(range.start, data).is_ok()
+        data.len() as u64 == range.end - range.start && self.verify_entry(range.start, data).is_ok()
     }
 
     async fn load_block(
@@ -564,7 +608,7 @@ impl TieredReadAt {
                     .max_read_size()
                     .map_or(u64::MAX, |size| size.get() as u64),
             );
-        (limit / options.block_bytes as u64).max(1)
+        (limit / self.entry_bytes as u64).max(1)
     }
 
     async fn fetch_blocks(
@@ -618,7 +662,7 @@ impl TieredReadAt {
                 let start = usize::try_from(range.start - offset)?;
                 let end = usize::try_from(range.end - offset)?;
                 let block = &buffer.as_slice()[start..end];
-                (self.verify)(range.start, block)?;
+                self.verify_entry(range.start, block)?;
                 // The source may return a slice of a much larger allocation, even for one block.
                 Ok(Bytes::copy_from_slice(block))
             })
@@ -711,7 +755,7 @@ impl TieredReadAt {
             return Ok(ByteBuffer::empty().aligned(alignment));
         }
 
-        let block_bytes = self.cache.options.block_bytes as u64;
+        let block_bytes = self.entry_bytes as u64;
         let first = offset / block_bytes;
         let last = (end - 1) / block_bytes;
         if first == last {
@@ -721,7 +765,7 @@ impl TieredReadAt {
         }
 
         let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
-        let window_blocks = MAX_BATCH_BYTES / self.cache.options.block_bytes;
+        let window_blocks = MAX_BATCH_BYTES / self.entry_bytes;
         let mut pending = stream::iter((first..=last).step_by(window_blocks))
             .map(|start| async move {
                 let end = (start + window_blocks as u64).min(last + 1);
@@ -745,7 +789,7 @@ impl TieredReadAt {
     }
 
     fn group_ranges(&self, ordered: &[(usize, Range<u64>)]) -> Vec<(Range<u64>, Range<usize>)> {
-        let block_bytes = self.cache.options.block_bytes as u64;
+        let block_bytes = self.entry_bytes as u64;
         let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
         for (position, (_, range)) in ordered.iter().enumerate() {
             if let Some((span, members)) = groups.last_mut() {
