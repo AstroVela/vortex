@@ -953,3 +953,49 @@ async fn cancelled_last_attachment_keeps_its_source_slot_until_io_settles() -> V
         .close()
         .await
 }
+
+#[tokio::test]
+async fn cancelled_pre_dispatch_check_releases_the_source_without_io() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::with_concurrency(1);
+    let (mut object, verify) = source.attachment("waiting", "v1")?;
+    let waiting = Arc::new(Notify::new());
+    let entered = Arc::clone(&waiting);
+    let first = AtomicBool::new(true);
+    object.access = TieredReadScope::new(
+        "waiting".into(),
+        Arc::new(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                return future::ready(Ok(())).boxed();
+            }
+            entered.notify_one();
+            future::pending().boxed()
+        }),
+    )?;
+    let reader = cache.reader_with_entry_size(
+        object,
+        Arc::clone(&source) as Arc<dyn VortexReadAt>,
+        verify,
+        2 * BLOCK,
+    )?;
+    let mut read = reader.read_at(0, 1, Alignment::none());
+    tokio::select! {
+        result = &mut read => vortex_error::vortex_bail!("Completed before cancellation: {result:?}"),
+        () = waiting.notified() => {}
+    }
+    drop((read, reader));
+    let other = source.attach(&cache, "independent", "v1")?;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        other.read_at(0, 1, Alignment::none()),
+    )
+    .await
+    .map_err(|e| vortex_err!("Leaked permit during authorization: {e}"))??;
+    assert_eq!(*source.calls.lock(), [(0, BLOCK)]);
+    drop(other);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}

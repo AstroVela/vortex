@@ -648,6 +648,9 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
+        // Recheck after queueing, but on the caller's future. Cancellation
+        // before dispatch must release every permit even if the check stalls.
+        (self.authorize)().await?;
         let grouped = self.entry_bytes > self.cache.options.block_bytes;
         let reader = self.clone();
         // A source can have I/O that outlives a dropped future (such as a blocking file
@@ -660,7 +663,6 @@ impl TieredReadAt {
                 // Keep the registration even if the cancelled caller drops
                 // the last attachment and immediately reattaches this source.
                 let _attachment = reader.source_slots;
-                (reader.authorize)().await?;
                 let buffer = if !grouped {
                     read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
                         .await?
