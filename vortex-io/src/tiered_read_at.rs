@@ -65,7 +65,7 @@ use crate::combine_read_authorization;
 use crate::compat::Compat;
 use crate::read_at::check_concurrency;
 use crate::read_at::check_read_allocation;
-use crate::read_at::read_at_bounded_with_scope;
+use crate::read_at::read_at_bounded_with;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -638,45 +638,40 @@ impl TieredReadAt {
             .acquire_many_owned(u32::try_from(length)?)
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
-        let reader = self.clone();
-        // Only the caller holds a strong reference. A detached fill may finish
-        // in-flight I/O, but must not start another part after cancellation.
-        let demand = Arc::new(());
-        let caller = Arc::downgrade(&demand);
-        // A source can have I/O that outlives a dropped future (such as a blocking file
-        // read). Once dispatched, keep the permits and the pinned reader until it settles.
-        let buffer = self
-            .cache
-            .runtime
-            .spawn(async move {
-                let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
-                let authorize = reader.authorize;
-                let check = move || {
-                    let caller = Weak::clone(&caller);
-                    let authorize = Arc::clone(&authorize);
-                    async move {
-                        vortex_ensure!(caller.strong_count() != 0, "Tiered read cancelled");
-                        authorize().await?;
-                        vortex_ensure!(caller.strong_count() != 0, "Tiered read cancelled");
-                        Ok(())
-                    }
-                    .boxed()
+        // Only dispatched I/O can outlive the caller. Waiting for authorization
+        // and advancing to the next source part stay on the caller's future.
+        let permits = Arc::new((source_slot, request, bytes));
+        (self.authorize)().await?;
+        let buffer = read_at_bounded_with(
+            self.source.as_ref(),
+            offset,
+            length,
+            Alignment::none(),
+            Some(self.authorize.as_ref()),
+            |at, len, alignment| {
+                let permits = Arc::clone(&permits);
+                let reader = self.clone();
+                let runtime = &self.cache.runtime;
+                let read = {
+                    let _guard = runtime.enter();
+                    reader.source.read_at(at, len, alignment)
                 };
-                check().await?;
-                read_at_bounded_with_scope(
-                    reader.source.as_ref(),
-                    offset,
-                    length,
-                    Alignment::none(),
-                    Some(&check),
-                )
-                .await?
-                .try_into_host()?
-                .await
-            })
-            .await
-            .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
-        drop(demand);
+                let task = runtime.spawn(async move {
+                    // A blocking source may still be using its reader and budget
+                    // after cancellation. Keep both until this part settles.
+                    let (_reader, _permits) = (reader, permits);
+                    let bytes = read.await?.try_into_host()?.await?;
+                    Ok(BufferHandle::new_host(bytes))
+                });
+                async move {
+                    task.await
+                        .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))?
+                }
+            },
+        )
+        .await?
+        .try_into_host()?
+        .await?;
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()
@@ -784,6 +779,13 @@ impl TieredReadAt {
         if first == last {
             let data = self.load_window(first..first + 1, slots).await?;
             let start = usize::try_from(offset % block_bytes)?;
+            // A sparse result must not pin a much larger cache entry after eviction.
+            if self.entry_bytes > self.cache.options.block_bytes && length < data[0].len() / 2 {
+                return Ok(ByteBuffer::copy_from_aligned(
+                    &data[0][start..start + length],
+                    alignment,
+                ));
+            }
             return Ok(ByteBuffer::from(data[0].slice(start..start + length)).aligned(alignment));
         }
 
