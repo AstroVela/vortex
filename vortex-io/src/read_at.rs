@@ -194,44 +194,20 @@ pub async fn read_at_bounded(
     length: usize,
     alignment: Alignment,
 ) -> VortexResult<BufferHandle> {
-    let (buffer, split) =
-        read_at_bounded_with_scope(reader, offset, length, alignment, None).await?;
-    if split && let Some(authorize) = reader.read_authorization() {
-        authorize().await?;
-    }
-    Ok(buffer)
-}
-
-// A tiered caller supplies the sealed size and the combined authorization
-// of the pinned read view and the source, including cancellation checks.
-// The caller must reauthorize a split result after releasing source permits.
-pub(crate) async fn read_at_bounded_with_scope(
-    reader: &dyn VortexReadAt,
-    offset: u64,
-    length: usize,
-    alignment: Alignment,
-    sealed: Option<(u64, &ReadAuthorization)>,
-) -> VortexResult<(BufferHandle, bool)> {
     check_read_allocation(length, alignment)?;
     let Some(cap) = reader.max_read_size().filter(|cap| length > cap.get()) else {
-        return Ok((reader.read_at(offset, length, alignment).await?, false));
+        return reader.read_at(offset, length, alignment).await;
     };
     let end = offset
         .checked_add(u64::try_from(length)?)
         .ok_or_else(|| vortex_err!("Bounded read range overflow"))?;
-    // A pinned tiered object already carries its authenticated size. Avoid
-    // starting a separate metadata I/O operation outside the dispatch guard.
-    let size = match sealed {
-        Some((size, _)) => size,
-        None => reader.size().await?,
-    };
-    vortex_ensure!(end <= size, "Bounded read exceeds the source size");
+    vortex_ensure!(
+        end <= reader.size().await?,
+        "Bounded read exceeds the source size"
+    );
     let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
     let mut position = offset;
     for part in output.as_mut_slice().chunks_mut(cap.get()) {
-        if let Some((_, authorize)) = sealed {
-            authorize().await?;
-        }
         let buffer = reader
             .read_at(position, part.len(), Alignment::none())
             .await?
@@ -241,7 +217,10 @@ pub(crate) async fn read_at_bounded_with_scope(
         part.copy_from_slice(buffer.as_slice());
         position += part.len() as u64;
     }
-    Ok((BufferHandle::new_host(output.freeze()), true))
+    if let Some(authorize) = reader.read_authorization() {
+        authorize().await?;
+    }
+    Ok(BufferHandle::new_host(output.freeze()))
 }
 
 pub(crate) fn check_read_allocation(length: usize, alignment: Alignment) -> VortexResult<()> {

@@ -921,7 +921,7 @@ async fn cancelled_split_fill_releases_permits_without_starting_the_next_part() 
         () = source.entered.notified() => {}
     }
     drop(abandoned);
-    assert_eq!(cache.remote_bytes.available_permits(), 0);
+    assert_eq!(cache.remote_bytes.available_permits(), BLOCK);
     release
         .send(())
         .map_err(|()| vortex_err!("Origin dropped"))?;
@@ -939,7 +939,7 @@ async fn cancelled_split_fill_releases_permits_without_starting_the_next_part() 
         .await
 }
 
-async fn blocked_split_check(after: usize) -> VortexResult<()> {
+async fn blocked_split_check(after: usize, cancel: bool) -> VortexResult<()> {
     let dir = private_tempdir()?;
     let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
     let source = Origin::with_limits(1, NonZeroUsize::new(BLOCK));
@@ -969,8 +969,7 @@ async fn blocked_split_check(after: usize) -> VortexResult<()> {
         () = waiting.notified() => {}
     }
     assert_eq!(source.calls.lock().len(), after);
-    // Cancel a pending per-part check, but keep the final check parked.
-    let parked = (after == 2).then_some(read);
+    let parked = (!cancel).then_some(read);
     let other = source.attach(&cache, "independent", "v1")?;
     tokio::time::timeout(
         Duration::from_secs(3),
@@ -989,12 +988,17 @@ async fn blocked_split_check(after: usize) -> VortexResult<()> {
 
 #[tokio::test]
 async fn cancellation_during_split_authorization_frees_the_origin_budget() -> VortexResult<()> {
-    blocked_split_check(1).await
+    blocked_split_check(1, true).await
+}
+
+#[tokio::test]
+async fn pending_intermediate_authorization_does_not_hold_the_origin_budget() -> VortexResult<()> {
+    blocked_split_check(1, false).await
 }
 
 #[tokio::test]
 async fn pending_final_authorization_does_not_hold_the_origin_budget() -> VortexResult<()> {
-    blocked_split_check(2).await
+    blocked_split_check(2, false).await
 }
 
 #[tokio::test]
