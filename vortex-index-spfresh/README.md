@@ -298,8 +298,12 @@ the same handle with different routing budgets while a read is pending.
    4096-byte-page extents in probe order. The plan retains its originating
    handle through the Rust borrow. TLS retains no borrowed input or data pages.
 2. Rust submits positional reads through `VortexReadAt` on the pinned posting source.
-   It coalesces overlapping and adjacent extents up to 1 MiB, leaves gaps unread,
-   and restores probe order with shared slices. Within one query the number
+   It coalesces overlapping and adjacent extents up to 1 MiB and restores probe
+   order with shared slices. The plan requests only selected extents. By default
+   the tiered cache leaves gaps unread. A scope using `with_gap_coalescing()`
+   can join two missing runs within the origin's coalescing distance. It verifies
+   the whole response and discards the gap. Extra bytes cannot exceed half
+   the missing bytes in that GET. Within one query the number
    of outstanding reads is limited by the source concurrency and a cap of 32. The local
    file reader splits the batch across at most four workers in a dedicated blocking
    I/O pool shared by raw indexes. A caller can therefore drive a search from its

@@ -1255,3 +1255,25 @@ async fn cancelled_pair_holds_the_full_span_until_io_settles() -> VortexResult<(
     assert_eq!(cache.remote_bytes.available_permits(), 3 * BLOCK);
     Ok(())
 }
+
+#[test]
+fn nested_ranges_do_not_bridge_previously_requested_pages() {
+    let b = BLOCK as u64;
+    // Block 513 is already requested by the first group. Whether its
+    // lookup is hot, queued, or in flight must not affect the plan.
+    let ordered = vec![
+        (0, 0..515 * b),
+        (1, 512 * b..513 * b),
+        (2, 514 * b..515 * b),
+        (3, 517 * b..518 * b),
+        (4, 519 * b..520 * b),
+    ];
+    let groups = TieredReadAt::group_ranges(&ordered, b);
+    let windows = TieredReadAt::pair_groups(groups, b, 256, b)
+        .map(|((_, members), more)| (members, more.map(|(_, ids)| ids)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        windows,
+        [(0..1, None), (1..2, None), (2..3, None), (3..4, Some(4..5))]
+    );
+}

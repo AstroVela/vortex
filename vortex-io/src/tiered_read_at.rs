@@ -546,6 +546,9 @@ pub struct TieredReadAt {
     verify: Arc<BlockVerifier>,
 }
 
+// Physical byte span and positions in the sorted list of logical reads.
+type ReadGroup = (Range<u64>, Range<usize>);
+
 struct BlockRequest {
     block: u64,
     key: Vec<u8>,
@@ -926,11 +929,8 @@ impl TieredReadAt {
         }
     }
 
-    fn group_ranges(
-        ordered: &[(usize, Range<u64>)],
-        block_bytes: u64,
-    ) -> Vec<(Range<u64>, Range<usize>)> {
-        let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+    fn group_ranges(ordered: &[(usize, Range<u64>)], block_bytes: u64) -> Vec<ReadGroup> {
+        let mut groups: Vec<ReadGroup> = Vec::new();
         for (position, (_, range)) in ordered.iter().enumerate() {
             if let Some((span, members)) = groups.last_mut() {
                 let end = span.end.max(range.end);
@@ -946,6 +946,37 @@ impl TieredReadAt {
             groups.push((range.clone(), position..position + 1));
         }
         groups
+    }
+
+    fn pair_groups(
+        groups: Vec<ReadGroup>,
+        entry: u64,
+        max_blocks: u64,
+        gap_bytes: u64,
+    ) -> impl Iterator<Item = (ReadGroup, Option<ReadGroup>)> {
+        let mut groups = groups.into_iter().peekable();
+        let mut covered_end = 0;
+        std::iter::from_fn(move || {
+            let group = groups.next()?;
+            let left = group.0.end.div_ceil(entry);
+            // A request larger than a batch is a group on its own. Later
+            // groups can be nested in it. Never bridge a page already
+            // requested anywhere in this batch, even if it is a cache hit.
+            covered_end = covered_end.max(left);
+            let other = groups.next_if(|(next, _)| {
+                let right = next.start / entry;
+                let blocks = next.end.div_ceil(entry) - group.0.start / entry;
+                left == covered_end
+                    && left < right
+                    && blocks <= max_blocks
+                    && (right - left) * entry <= gap_bytes
+                    && right - left <= blocks / 3
+            });
+            if let Some((next, _)) = &other {
+                covered_end = next.end.div_ceil(entry);
+            }
+            Some((group, other))
+        })
     }
 
     async fn read_ranges(
@@ -970,27 +1001,17 @@ impl TieredReadAt {
         let slots = Semaphore::new(concurrency);
         let slots = &slots;
         let entry = self.entry_bytes as u64;
-        let mut groups = Self::group_ranges(&ordered, entry).into_iter().peekable();
         let max_blocks = if self.gap_bytes >= entry {
             self.max_batch_blocks()
         } else {
             0
         };
-        let windows = std::iter::from_fn(|| {
-            let group = groups.next()?;
-            let other = groups.next_if(|(next, _)| {
-                let left = group.0.end.div_ceil(entry);
-                let right = next.start / entry;
-                let blocks = next.end.div_ceil(entry) - group.0.start / entry;
-                // Pair whole groups only. A source or cache budget must
-                // never force a contiguous run to split to make room.
-                left < right
-                    && blocks <= max_blocks
-                    && (right - left) * entry <= self.gap_bytes
-                    && right - left <= blocks / 3
-            });
-            Some((group, other))
-        });
+        let windows = Self::pair_groups(
+            Self::group_ranges(&ordered, entry),
+            entry,
+            max_blocks,
+            self.gap_bytes,
+        );
         let mut pending = stream::iter(windows)
             .map(|((range, members), other)| async move {
                 let start = range.start;
