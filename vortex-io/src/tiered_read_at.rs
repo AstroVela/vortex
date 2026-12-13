@@ -652,7 +652,7 @@ impl TieredReadAt {
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
                 let authorize = reader.authorize;
                 let check = move || {
-                    let caller = caller.clone();
+                    let caller = Weak::clone(&caller);
                     let authorize = Arc::clone(&authorize);
                     async move {
                         vortex_ensure!(caller.strong_count() != 0, "Tiered read cancelled");
