@@ -49,6 +49,7 @@ struct Origin {
     gate: Mutex<Option<oneshot::Receiver<()>>>,
     entered: Arc<Notify>,
     authorized: Arc<AtomicBool>,
+    size_requested: AtomicBool,
     corrupt: AtomicBool,
     detach: AtomicBool,
     concurrency: usize,
@@ -74,6 +75,7 @@ impl Origin {
             gate: Mutex::default(),
             entered: Arc::new(Notify::new()),
             authorized: Arc::new(AtomicBool::new(true)),
+            size_requested: AtomicBool::new(false),
             corrupt: AtomicBool::new(false),
             detach: AtomicBool::new(false),
             concurrency,
@@ -153,6 +155,7 @@ impl VortexReadAt for Origin {
         self.read_limit
     }
     fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        self.size_requested.store(true, Ordering::Release);
         self.bytes.size()
     }
 
@@ -858,6 +861,7 @@ async fn dense_entries_obey_cache_and_source_budgets() -> VortexResult<()> {
     }
     let reader = source.attach_with_entry_size(&cache, "test", "v1", 2 * BLOCK)?;
     reader.read_at(0, 1, Alignment::none()).await?;
+    assert!(!source.size_requested.load(Ordering::Acquire));
     assert_eq!(*source.calls.lock(), [(0, BLOCK), (BLOCK as u64, BLOCK)]);
     drop(reader);
     Arc::into_inner(cache)
@@ -972,6 +976,37 @@ async fn cancellation_during_split_authorization_frees_the_origin_budget() -> Vo
     .map_err(|e| vortex_err!("Leaked permit during authorization: {e}"))??;
     assert_eq!(*source.calls.lock(), [(0, BLOCK), (0, BLOCK)]);
     drop((reader, other));
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
+
+#[tokio::test]
+async fn sparse_ranges_in_the_same_entry_do_not_pin_the_full_entry() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let config = TieredReadOptions {
+        memory_bytes: 8 * BLOCK,
+        in_flight_bytes: 4 * BLOCK,
+        max_range_bytes: 4 * BLOCK,
+        ..options()?
+    };
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    let source = Origin::new();
+    let reader = source.attach_with_entry_size(&cache, "shared", "v1", 4 * BLOCK)?;
+    let data = Bytes::copy_from_slice(source.bytes.as_slice());
+    cache.blocks.insert(reader.block_key(0), data.clone());
+    let last = data.len() - 1;
+    let results = reader
+        .read_many(vec![(0, 1), (last as u64, 1)], Alignment::none(), 1)
+        .await?;
+    for (result, at) in results.into_iter().zip([0, last]) {
+        let bytes = result.try_into_host()?.await?;
+        assert_eq!(bytes.as_slice(), &data[at..=at]);
+        assert_ne!(bytes.as_slice().as_ptr(), data[at..].as_ptr());
+    }
+    assert!(source.calls.lock().is_empty());
+    drop(reader);
     Arc::into_inner(cache)
         .ok_or_else(|| vortex_err!("Outstanding reader"))?
         .close()

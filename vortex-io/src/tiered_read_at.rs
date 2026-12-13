@@ -647,7 +647,7 @@ impl TieredReadAt {
             offset,
             length,
             Alignment::none(),
-            Some(self.authorize.as_ref()),
+            Some((self.size, self.authorize.as_ref())),
             |at, len, alignment| {
                 let permits = Arc::clone(&permits);
                 let reader = self.clone();
@@ -814,7 +814,9 @@ impl TieredReadAt {
     }
 
     fn group_ranges(&self, ordered: &[(usize, Range<u64>)]) -> Vec<(Range<u64>, Range<usize>)> {
-        let block_bytes = self.entry_bytes as u64;
+        // Keep sparse members separate even when they hit the same cache
+        // entry. Otherwise their returned slices retain the gaps between them.
+        let block_bytes = self.cache.options.block_bytes as u64;
         let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
         for (position, (_, range)) in ordered.iter().enumerate() {
             if let Some((span, members)) = groups.last_mut() {

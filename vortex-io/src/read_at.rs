@@ -208,7 +208,7 @@ pub(crate) async fn read_at_bounded_with<F: Future<Output = VortexResult<BufferH
     offset: u64,
     length: usize,
     alignment: Alignment,
-    scope: Option<&ReadAuthorization>,
+    sealed: Option<(u64, &ReadAuthorization)>,
     dispatch: impl Fn(u64, usize, Alignment) -> F,
 ) -> VortexResult<BufferHandle> {
     check_read_allocation(length, alignment)?;
@@ -218,14 +218,17 @@ pub(crate) async fn read_at_bounded_with<F: Future<Output = VortexResult<BufferH
     let end = offset
         .checked_add(u64::try_from(length)?)
         .ok_or_else(|| vortex_err!("Bounded read range overflow"))?;
-    vortex_ensure!(
-        end <= reader.size().await?,
-        "Bounded read exceeds the source size"
-    );
+    // A pinned tiered object already carries its authenticated size. Avoid
+    // starting a separate metadata I/O operation outside the dispatch guard.
+    let size = match sealed {
+        Some((size, _)) => size,
+        None => reader.size().await?,
+    };
+    vortex_ensure!(end <= size, "Bounded read exceeds the source size");
     let mut output = ByteBufferMut::zeroed_aligned(length, alignment);
     let mut position = offset;
     for part in output.as_mut_slice().chunks_mut(cap.get()) {
-        if let Some(authorize) = scope {
+        if let Some((_, authorize)) = sealed {
             authorize().await?;
         }
         let buffer = dispatch(position, part.len(), Alignment::none())
@@ -236,7 +239,7 @@ pub(crate) async fn read_at_bounded_with<F: Future<Output = VortexResult<BufferH
         part.copy_from_slice(buffer.as_slice());
         position += part.len() as u64;
     }
-    if let Some(authorize) = scope {
+    if let Some((_, authorize)) = sealed {
         authorize().await?;
     } else if let Some(authorize) = reader.read_authorization() {
         authorize().await?;
