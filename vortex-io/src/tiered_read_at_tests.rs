@@ -15,6 +15,7 @@ use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+use tokio::sync::oneshot as tokio_oneshot;
 use vortex_array::buffer::BufferHandle;
 use vortex_buffer::Alignment;
 use vortex_buffer::ByteBuffer;
@@ -1009,7 +1010,7 @@ async fn revoking_a_queued_fill_stops_the_worker_before_dispatch() -> VortexResu
     let requests = [BlockRequest {
         block: 0,
         key: reader.block_key(0),
-        response: tokio::sync::oneshot::channel().0,
+        response: tokio_oneshot::channel().0,
     }];
     let slots = Semaphore::new(1);
     let mut fill = Box::pin(reader.fetch_blocks(&requests, &slots));
