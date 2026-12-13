@@ -1095,8 +1095,9 @@ async fn sparse_misses_verify_the_gap_without_caching_it() -> VortexResult<()> {
 async fn sparse_batches_respect_source_budgets_short_tails_and_partial_hits() -> VortexResult<()> {
     let dir = private_tempdir()?;
     let mut config = options()?;
-    config.memory_bytes = 16 * BLOCK;
+    config.memory_bytes = 32 * BLOCK;
     config.in_flight_bytes = 8 * BLOCK;
+    config.max_range_bytes = 8 * BLOCK;
     let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
     let ranges = vec![(0, 1), ((2 * BLOCK) as u64, 1)];
     for (version, distance, size, limit, opt_in) in [
@@ -1120,20 +1121,24 @@ async fn sparse_batches_respect_source_budgets_short_tails_and_partial_hits() ->
             [(0, BLOCK), ((2 * BLOCK) as u64, size - 2 * BLOCK)]
         );
     }
+    let source = sparse_origin(2 * BLOCK, 6 * BLOCK);
+    let ranges = vec![(0, 2 * BLOCK), ((4 * BLOCK) as u64, 2 * BLOCK)];
+    // Four cold blocks allow two extra blocks in a single physical read.
+    let (mut object, verify) = source.attachment("sparse", "cold")?;
+    object.access = object.access.with_gap_coalescing();
+    let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
+    reader
+        .read_many(ranges.clone(), Alignment::none(), 1)
+        .await?;
+    assert_eq!(*source.calls.lock(), [(0, 6 * BLOCK)]);
+    source.calls.lock().clear();
     // Half of the first run is warm. Three blocks are missing in
     // total, so reading two extra blocks would exceed the 50% limit.
-    let source = sparse_origin(2 * BLOCK, 6 * BLOCK);
     let (mut object, verify) = source.attachment("sparse", "mixed")?;
     object.access = object.access.with_gap_coalescing();
     let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
     reader.read_at(0, 1, Alignment::none()).await?;
-    reader
-        .read_many(
-            vec![(0, 2 * BLOCK), ((4 * BLOCK) as u64, 2 * BLOCK)],
-            Alignment::none(),
-            1,
-        )
-        .await?;
+    reader.read_many(ranges, Alignment::none(), 1).await?;
     assert_eq!(
         *source.calls.lock(),
         [
@@ -1175,6 +1180,43 @@ async fn only_identical_scope_callbacks_are_shared_at_each_boundary() -> VortexR
         assert_eq!(checks.swap(0, Ordering::Relaxed), 3 * per_boundary);
         reader.read_at(0, 1, Alignment::none()).await?;
         assert_eq!(checks.swap(0, Ordering::Relaxed), 2 * per_boundary);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn paired_posting_results_retain_only_their_own_run() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    config.memory_bytes = 64 * BLOCK;
+    config.in_flight_bytes = 24 * BLOCK;
+    config.max_range_bytes = 24 * BLOCK;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    let mut source = sparse_origin(BLOCK, 24 * BLOCK);
+    Arc::get_mut(&mut source).expect("new source").coalesce =
+        Some(CoalesceConfig::new(BLOCK as u64, (24 * BLOCK) as u64));
+    let (mut object, verify) = source.attachment("sparse", "asymmetric")?;
+    object.access = object.access.with_gap_coalescing();
+    let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
+    let ranges = vec![(0, 12 * BLOCK), ((13 * BLOCK) as u64, 11 * BLOCK)];
+    for _ in 0..2 {
+        let buffers = reader
+            .read_many(ranges.clone(), Alignment::of::<f32>(), 1)
+            .await?;
+        assert_eq!(buffers.len(), 2);
+        for (data, &(offset, length)) in buffers.into_iter().zip(&ranges) {
+            let bytes = data.try_into_host()?.await?;
+            let start = usize::try_from(offset)?;
+            assert_eq!(
+                bytes.as_slice(),
+                &source.bytes.as_slice()[start..start + length]
+            );
+            let owned = bytes
+                .try_into_mut()
+                .map_err(|_| vortex_err!("Posting buffer was shared"))?;
+            assert!(owned.capacity() <= length + *Alignment::DEFAULT_ALIGNMENT);
+        }
+        assert_eq!(*source.calls.lock(), [(0, 24 * BLOCK)]);
     }
     Ok(())
 }
