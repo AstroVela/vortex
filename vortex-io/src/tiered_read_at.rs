@@ -639,6 +639,10 @@ impl TieredReadAt {
             .await
             .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
         let reader = self.clone();
+        // Only the caller holds a strong reference. A detached fill may finish
+        // in-flight I/O, but must not start another part after cancellation.
+        let demand = Arc::new(());
+        let caller = Arc::downgrade(&demand);
         // A source can have I/O that outlives a dropped future (such as a blocking file
         // read). Once dispatched, keep the permits and the pinned reader until it settles.
         let buffer = self
@@ -646,13 +650,25 @@ impl TieredReadAt {
             .runtime
             .spawn(async move {
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
-                (reader.authorize)().await?;
+                let authorize = reader.authorize;
+                let check = move || {
+                    let caller = caller.clone();
+                    let authorize = Arc::clone(&authorize);
+                    async move {
+                        vortex_ensure!(caller.strong_count() != 0, "Tiered read cancelled");
+                        authorize().await?;
+                        vortex_ensure!(caller.strong_count() != 0, "Tiered read cancelled");
+                        Ok(())
+                    }
+                    .boxed()
+                };
+                check().await?;
                 read_at_bounded_with_scope(
                     reader.source.as_ref(),
                     offset,
                     length,
                     Alignment::none(),
-                    Some(reader.authorize.as_ref()),
+                    Some(&check),
                 )
                 .await?
                 .try_into_host()?
@@ -660,6 +676,7 @@ impl TieredReadAt {
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
+        drop(demand);
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()

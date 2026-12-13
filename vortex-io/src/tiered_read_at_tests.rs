@@ -897,3 +897,36 @@ async fn revocation_stops_a_split_fill_before_the_next_origin_call() -> VortexRe
         .close()
         .await
 }
+
+#[tokio::test]
+async fn cancelled_split_fill_releases_permits_without_starting_the_next_part() -> VortexResult<()>
+{
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let source = Origin::with_limits(1, NonZeroUsize::new(BLOCK));
+    let reader = source.attach_with_entry_size(&cache, "shared", "v1", 2 * BLOCK)?;
+    let (release, gate) = oneshot::channel();
+    *source.gate.lock() = Some(gate);
+    let mut abandoned = reader.read_at(0, 1, Alignment::none());
+    tokio::select! {
+        result = &mut abandoned => vortex_error::vortex_bail!("Completed before cancellation: {result:?}"),
+        () = source.entered.notified() => {}
+    }
+    drop(abandoned);
+    assert_eq!(cache.remote_bytes.available_permits(), 0);
+    release
+        .send(())
+        .map_err(|()| vortex_err!("Origin dropped"))?;
+    // This read uses the same single-slot source, so completion proves
+    // the previous fill settled without launching a second chunk.
+    let tail = reader.read_at((2 * BLOCK) as u64, 1, Alignment::none());
+    tokio::time::timeout(Duration::from_secs(5), tail)
+        .await
+        .map_err(|e| vortex_err!("Leaked permit: {e}"))??;
+    assert_eq!(*source.calls.lock(), [(0, BLOCK), ((2 * BLOCK) as u64, 17)]);
+    drop(reader);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await
+}
