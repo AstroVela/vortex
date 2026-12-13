@@ -1026,3 +1026,114 @@ async fn revoking_a_queued_fill_stops_the_worker_before_dispatch() -> VortexResu
         .close()
         .await
 }
+
+#[tokio::test]
+async fn parallel_verification_checks_complete_entries_before_publication() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let config = TieredReadOptions {
+        memory_bytes: 4 * MAX_BATCH_BYTES,
+        in_flight_bytes: MAX_BATCH_BYTES,
+        max_range_bytes: MAX_BATCH_BYTES,
+        ..options()?
+    };
+    let mut origin = Origin::new();
+    let len = MAX_BATCH_BYTES + MAX_BATCH_BYTES / 2 + 17;
+    Arc::get_mut(&mut origin).expect("sole owner").bytes = ByteBuffer::from(vec![7; len]);
+    let checked = Arc::new(Mutex::new(Vec::new()));
+    let reject = Arc::new(AtomicBool::new(true));
+    for restart in [false, true] {
+        let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+        let (object, verify) = origin.attachment("parallel", "v1")?;
+        let blocks = Arc::clone(&checked);
+        let corrupt = Arc::clone(&reject);
+        let serial = cache.reader_with_entry_size(
+            object,
+            Arc::clone(&origin) as Arc<dyn VortexReadAt>,
+            Arc::new(move |at, bytes| {
+                blocks
+                    .lock()
+                    .push((at, bytes.len(), std::thread::current().id()));
+                vortex_ensure!(
+                    !corrupt.load(Ordering::Acquire) || at != (MAX_BATCH_BYTES - BLOCK) as u64,
+                    "bad final block"
+                );
+                verify(at, bytes)
+            }),
+            MAX_BATCH_BYTES,
+        )?;
+        let reader = serial.clone().with_parallel_verification();
+        assert_eq!(reader.uri(), serial.uri());
+        if !restart {
+            // Request just the first byte. A failure in the other half must
+            // reject the entire fill, leaving no cache entry for the next read.
+            assert!(
+                reader
+                    .read_at(0, 1, Alignment::none())
+                    .await
+                    .is_err_and(|e| e.to_string().contains("bad final block"))
+            );
+            assert!(cache.blocks.memory().get(&reader.block_key(0)).is_none());
+            reject.store(false, Ordering::Release);
+            checked.lock().clear();
+        }
+        // Check a full entry and a short, odd number of blocks on both
+        // origin fills and recovered disk hits.
+        for (start, end) in [(0, MAX_BATCH_BYTES), (MAX_BATCH_BYTES, len)] {
+            let data = reader
+                .read_at(start as u64, 1, Alignment::none())
+                .await?
+                .try_into_host()?
+                .await?;
+            assert_eq!(data.as_slice(), &[7]);
+            let mut calls = std::mem::take(&mut *checked.lock());
+            calls.sort_by_key(|v| v.0);
+            assert_eq!(calls.len(), (end - start).div_ceil(BLOCK));
+            for (i, (at, length, _)) in calls.iter().enumerate() {
+                let expected = start + i * BLOCK;
+                assert_eq!((*at, *length), (expected as u64, BLOCK.min(end - expected)));
+            }
+            assert_ne!(calls[0].2, calls[calls.len() - 1].2);
+        }
+        if restart {
+            assert!(origin.calls.lock().is_empty());
+        } else {
+            assert_eq!(
+                *origin.calls.lock(),
+                [
+                    (0, MAX_BATCH_BYTES),
+                    (0, MAX_BATCH_BYTES),
+                    (MAX_BATCH_BYTES as u64, len - MAX_BATCH_BYTES)
+                ]
+            );
+            origin.calls.lock().clear();
+        }
+        // A busy helper must not queue the reader. The unchanged serial
+        // reader shares the entry and verifies it independently too.
+        let thread = std::thread::current().id();
+        for (r, busy) in [(&serial, false), (&reader, true)] {
+            let busy = busy.then(|| {
+                cache
+                    .verification_worker
+                    .try_acquire()
+                    .expect("free helper")
+            });
+            r.read_at(0, 1, Alignment::none()).await?;
+            drop(busy);
+            let calls = std::mem::take(&mut *checked.lock());
+            assert_eq!(calls.len(), MAX_BATCH_BYTES / BLOCK);
+            assert!(calls.iter().all(|v| v.2 == thread));
+        }
+        assert!(origin.calls.lock().is_empty());
+        // A short tail still verifies every block inline.
+        reader.verify_entry(0, &origin.bytes[..MIN_PARALLEL_BYTES - BLOCK])?;
+        let calls = std::mem::take(&mut *checked.lock());
+        assert_eq!(calls.len(), MIN_PARALLEL_BYTES / BLOCK - 1);
+        assert!(calls.iter().all(|v| v.2 == thread));
+        drop((reader, serial));
+        Arc::into_inner(cache)
+            .ok_or_else(|| vortex_err!("Outstanding reader"))?
+            .close()
+            .await?;
+    }
+    Ok(())
+}

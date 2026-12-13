@@ -69,6 +69,8 @@ use crate::read_at::read_at_bounded;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
+// Amortize worker startup over at least 256 KiB per half for dense reads.
+const MIN_PARALLEL_BYTES: usize = 512 * 1024;
 const BLOCK_KEY_BYTES: usize = digest::SHA256_OUTPUT_LEN + size_of::<u64>();
 type BlockCache = HybridCache<Vec<u8>, Bytes, BuildHasherDefault<DefaultHasher>>;
 
@@ -159,6 +161,7 @@ pub struct TieredReadCache {
     in_flight: SingleFlight<Vec<u8>, Bytes>,
     remote_bytes: Arc<Semaphore>,
     remote_requests: Arc<Semaphore>,
+    verification_worker: Semaphore,
     sources: Mutex<HashMap<usize, Weak<SourceSlots>>>,
     options: TieredReadOptions,
     runtime: Handle,
@@ -242,6 +245,7 @@ impl TieredReadCache {
             in_flight: SingleFlight::new(),
             remote_bytes: Arc::new(Semaphore::new(options.in_flight_bytes)),
             remote_requests: Arc::new(Semaphore::new(options.concurrency.get())),
+            verification_worker: Semaphore::new(1),
             sources: Mutex::default(),
             options,
             runtime: Handle::current(),
@@ -363,6 +367,7 @@ impl TieredReadCache {
             uri: uri.into(),
             size: object.size,
             entry_bytes,
+            parallel_verification: false,
             authorize,
             source,
             source_slots,
@@ -516,6 +521,7 @@ pub struct TieredReadAt {
     // Addressing and single-flight operate on cache entries. Only the
     // verifier splits them back into the original authenticated blocks.
     entry_bytes: usize,
+    parallel_verification: bool,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
     source_slots: Arc<SourceSlots>,
@@ -529,6 +535,20 @@ struct BlockRequest {
 }
 
 impl TieredReadAt {
+    /// Allow large cache entries to be verified in two independent halves.
+    ///
+    /// Only use this with CPU-bound verifiers that can check blocks in any
+    /// order on an ordinary thread. Entries of at least 512 KiB with at
+    /// least two full blocks can borrow one scoped helper. At most one
+    /// helper per cache runs at a time. It joins before the read proceeds.
+    /// Other reads verify inline without waiting for the worker. This changes
+    /// neither the verification boundaries nor the identity of the entry.
+    #[must_use]
+    pub fn with_parallel_verification(mut self) -> Self {
+        self.parallel_verification = true;
+        self
+    }
+
     fn block_key(&self, block: u64) -> Vec<u8> {
         let mut key = Vec::with_capacity(BLOCK_KEY_BYTES);
         key.extend_from_slice(self.identity.as_ref());
@@ -543,6 +563,34 @@ impl TieredReadAt {
     }
 
     fn verify_entry(&self, start: u64, data: &[u8]) -> VortexResult<()> {
+        let step = self.cache.options.block_bytes;
+        if self.parallel_verification
+            && data.len() >= MIN_PARALLEL_BYTES
+            && data.len() >= 2 * step
+            && let Ok(_permit) = self.cache.verification_worker.try_acquire()
+        {
+            // Split at a verification boundary, including for a short final
+            // entry. No background work may outlive the borrowed data.
+            let mid = data.len().div_ceil(step) / 2 * step;
+            let (left, right) = data.split_at(mid);
+            return std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, || self.verify_blocks(start + mid as u64, right));
+                let Ok(worker) = worker else {
+                    return self.verify_blocks(start, data);
+                };
+                let first = self.verify_blocks(start, left);
+                let second = worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                first?;
+                second
+            });
+        }
+        self.verify_blocks(start, data)
+    }
+
+    fn verify_blocks(&self, start: u64, data: &[u8]) -> VortexResult<()> {
         let step = self.cache.options.block_bytes;
         for (i, bytes) in data.chunks(step).enumerate() {
             (self.verify)(start + (i * step) as u64, bytes)?;
