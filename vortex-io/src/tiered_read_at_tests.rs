@@ -1220,3 +1220,38 @@ async fn paired_posting_results_retain_only_their_own_run() -> VortexResult<()> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cancelled_pair_holds_the_full_span_until_io_settles() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    config.in_flight_bytes = 3 * BLOCK;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    let source = sparse_origin(BLOCK, 3 * BLOCK);
+    let (mut object, verify) = source.attachment("sparse", "cancel")?;
+    object.access = object.access.with_gap_coalescing();
+    let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
+    let (release, gate) = oneshot::channel();
+    *source.gate.lock() = Some(gate);
+    let ranges = vec![(0, 1), ((2 * BLOCK) as u64, 1)];
+    let mut leader = reader.read_many(ranges.clone(), Alignment::none(), 1);
+    tokio::select! {
+        result = &mut leader => vortex_error::vortex_bail!("Finished before the gate: {result:?}"),
+        () = source.entered.notified() => {}
+    }
+    let mut follower = reader.read_many(ranges, Alignment::none(), 1);
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(leader);
+    assert!(futures::poll!(&mut follower).is_pending());
+    assert_eq!(cache.remote_bytes.available_permits(), 0);
+    assert_eq!(*source.calls.lock(), [(0, 3 * BLOCK)]);
+    release
+        .send(())
+        .map_err(|()| vortex_err!("Origin dropped"))?;
+    let buffers = tokio::time::timeout(Duration::from_secs(5), follower)
+        .await
+        .map_err(|e| vortex_err!("Pair failed to resume: {e}"))??;
+    assert_eq!(buffers.len(), 2);
+    assert_eq!(cache.remote_bytes.available_permits(), 3 * BLOCK);
+    Ok(())
+}
