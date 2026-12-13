@@ -166,11 +166,14 @@ pub trait VortexReadAt: Send + Sync + 'static {
 }
 
 /// Require both authorizations when attaching one reader to another.
+/// A forwarded clone of the exact same live callback runs once per boundary.
+/// Never deduplicate by URI or domain, or reuse a previous authorization.
 pub fn combine_read_authorization(
     first: Option<Arc<ReadAuthorization>>,
     second: Option<Arc<ReadAuthorization>>,
 ) -> Option<Arc<ReadAuthorization>> {
     match (first, second) {
+        (Some(first), Some(second)) if Arc::ptr_eq(&first, &second) => Some(first),
         (Some(first), Some(second)) => Some(Arc::new(move || {
             let first = Arc::clone(&first);
             let second = Arc::clone(&second);

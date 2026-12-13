@@ -110,6 +110,7 @@ pub type BlockVerifier = dyn Fn(u64, &[u8]) -> VortexResult<()> + Send + Sync;
 pub struct TieredReadScope {
     domain: Arc<str>,
     authorize: Arc<ReadAuthorization>,
+    coalesce_gaps: bool,
 }
 
 impl std::fmt::Debug for TieredReadScope {
@@ -129,7 +130,23 @@ impl TieredReadScope {
             let authorize = Arc::clone(&authorize);
             Compat::new(async move { authorize().await }).boxed()
         });
-        Ok(Self { domain, authorize })
+        Ok(Self {
+            domain,
+            authorize,
+            coalesce_gaps: false,
+        })
+    }
+
+    /// Allow a multi-range read to join two missing runs across one unrequested gap.
+    ///
+    /// Only enable this when the view can read and verify the intervening bytes.
+    /// Both the source's coalescing distance and half the actual missing bytes
+    /// bound the gap. Gap blocks are verified but never returned or cached.
+    /// The default is to fetch only requested cache entries.
+    #[must_use]
+    pub fn with_gap_coalescing(mut self) -> Self {
+        self.coalesce_gaps = true;
+        self
     }
 
     /// Return the sharing domain for caches layered above the block cache.
@@ -340,6 +357,11 @@ impl TieredReadCache {
             source.read_authorization(),
         )
         .ok_or_else(|| vortex_err!("Tiered read requires an authorization"))?;
+        let gap_bytes = if object.access.coalesce_gaps {
+            source.coalesce_config().map_or(0, |config| config.distance)
+        } else {
+            0
+        };
         let mut hash = digest::Context::new(&digest::SHA256);
         hash.update(b"vortex-tiered-read-v1");
         for part in [object.access.domain, object.versioned_uri, object.integrity] {
@@ -363,6 +385,7 @@ impl TieredReadCache {
             uri: uri.into(),
             size: object.size,
             entry_bytes,
+            gap_bytes,
             authorize,
             source,
             source_slots,
@@ -516,11 +539,15 @@ pub struct TieredReadAt {
     // Addressing and single-flight operate on cache entries. Only the
     // verifier splits them back into the original authenticated blocks.
     entry_bytes: usize,
+    gap_bytes: u64,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
     source_slots: Arc<SourceSlots>,
     verify: Arc<BlockVerifier>,
 }
+
+// Physical byte span and positions in the sorted list of logical reads.
+type ReadGroup = (Range<u64>, Range<usize>);
 
 struct BlockRequest {
     block: u64,
@@ -699,6 +726,9 @@ impl TieredReadAt {
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
         drop(demand);
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
+        // Validate the entire physical response before any requested entry
+        // can be published, including bytes read only to bridge a gap.
+        self.verify_entry(offset, buffer.as_slice())?;
         requests
             .iter()
             .map(|request| {
@@ -706,7 +736,6 @@ impl TieredReadAt {
                 let start = usize::try_from(range.start - offset)?;
                 let end = usize::try_from(range.end - offset)?;
                 let block = &buffer.as_slice()[start..end];
-                self.verify_entry(range.start, block)?;
                 // The source may return a slice of a much larger allocation, even for one block.
                 Ok(Bytes::copy_from_slice(block))
             })
@@ -730,7 +759,12 @@ impl TieredReadAt {
         }
     }
 
-    async fn serve_window(&self, mut requests: mpsc::Receiver<BlockRequest>, slots: &Semaphore) {
+    async fn serve_window(
+        &self,
+        mut requests: mpsc::Receiver<BlockRequest>,
+        slots: &Semaphore,
+        gap: &Range<u64>,
+    ) {
         let max_blocks = self.max_batch_blocks();
         while let Some(first) = requests.recv().await {
             let mut pending = vec![first];
@@ -758,18 +792,50 @@ impl TieredReadAt {
                     batches.push(vec![request]);
                 }
             }
+            // Never bridge a hit or a follower within a requested run.
+            // Unrequested gap bytes may also be read by other queries.
+            // Recheck the ratio against the actual misses on both sides.
+            if !gap.is_empty()
+                && let Some(i) = batches.windows(2).position(|pair| {
+                    let left = &pair[0];
+                    let right = &pair[1];
+                    let first = left[0].block;
+                    let last = right[right.len() - 1].block;
+                    let span = self.block_range(last).end - self.block_range(first).start;
+                    left[left.len() - 1].block + 1 == gap.start
+                        && right[0].block == gap.end
+                        && last - first < max_blocks
+                        && 3 * (gap.end - gap.start) * self.entry_bytes as u64 <= span
+                })
+            {
+                let right = batches.remove(i + 1);
+                batches[i].extend(right);
+            }
             stream::iter(batches)
                 .for_each_concurrent(self.concurrency(), |batch| self.fill_blocks(batch, slots))
                 .await;
         }
     }
 
-    async fn load_window(&self, blocks: Range<u64>, slots: &Semaphore) -> VortexResult<Vec<Bytes>> {
+    async fn load_window(
+        &self,
+        blocks: Range<u64>,
+        slots: &Semaphore,
+        shared: Option<&mpsc::Sender<BlockRequest>>,
+    ) -> VortexResult<Vec<Bytes>> {
+        if let Some(queue) = shared {
+            return future::try_join_all(blocks.map(|block| self.load_block(block, queue))).await;
+        }
         let (requests, pending) = mpsc::channel(usize::try_from(blocks.end - blocks.start)?);
         let loads = future::try_join_all(blocks.map(|block| self.load_block(block, &requests)));
         // Poll the single-flight leaders first to queue adjacent misses. Both sides belong to the
         // read, so dropping it releases the leaders and lets other readers elect their own.
-        match future::select(pin!(loads), pin!(self.serve_window(pending, slots))).await {
+        match future::select(
+            pin!(loads),
+            pin!(self.serve_window(pending, slots, &(0..0))),
+        )
+        .await
+        {
             Either::Left((result, _)) => result,
             Either::Right(_) => Err(vortex_err!("Tiered block request queue closed early")),
         }
@@ -791,6 +857,7 @@ impl TieredReadAt {
         range: Range<u64>,
         alignment: Alignment,
         slots: &Semaphore,
+        shared: Option<&mpsc::Sender<BlockRequest>>,
     ) -> VortexResult<ByteBuffer> {
         let Range { start: offset, end } = range;
         let length = usize::try_from(end - offset)?;
@@ -803,7 +870,7 @@ impl TieredReadAt {
         let first = offset / block_bytes;
         let last = (end - 1) / block_bytes;
         if first == last {
-            let data = self.load_window(first..first + 1, slots).await?;
+            let data = self.load_window(first..first + 1, slots, shared).await?;
             let start = usize::try_from(offset % block_bytes)?;
             // A sparse result must not pin a much larger cache entry after eviction.
             if self.entry_bytes > self.cache.options.block_bytes && length < data[0].len() / 2 {
@@ -820,7 +887,7 @@ impl TieredReadAt {
         let mut pending = stream::iter((first..=last).step_by(window_blocks))
             .map(|start| async move {
                 let end = (start + window_blocks as u64).min(last + 1);
-                let blocks = self.load_window(start..end, slots).await;
+                let blocks = self.load_window(start..end, slots, shared).await;
                 (start..end, blocks)
             })
             .buffer_unordered(self.concurrency());
@@ -839,11 +906,31 @@ impl TieredReadAt {
         Ok(output.freeze())
     }
 
-    fn group_ranges(
-        ordered: &[(usize, Range<u64>)],
-        block_bytes: u64,
-    ) -> Vec<(Range<u64>, Range<usize>)> {
-        let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+    // Share only the queue of cache misses. Each run assembles its own
+    // result, so even a large aligned slice never pins the intervening gap.
+    async fn read_pair(
+        &self,
+        left: Range<u64>,
+        right: Range<u64>,
+        alignment: Alignment,
+        slots: &Semaphore,
+    ) -> VortexResult<(ByteBuffer, ByteBuffer)> {
+        let entry = self.entry_bytes as u64;
+        let gap = left.end.div_ceil(entry)..right.start / entry;
+        let count = right.end.div_ceil(entry) - left.start / entry;
+        let (requests, pending) = mpsc::channel(usize::try_from(count)?);
+        let loads = future::try_join(
+            self.read(left, alignment, slots, Some(&requests)),
+            self.read(right, alignment, slots, Some(&requests)),
+        );
+        match future::select(pin!(loads), pin!(self.serve_window(pending, slots, &gap))).await {
+            Either::Left((result, _)) => result,
+            Either::Right(_) => Err(vortex_err!("Tiered block request queue closed early")),
+        }
+    }
+
+    fn group_ranges(ordered: &[(usize, Range<u64>)], block_bytes: u64) -> Vec<ReadGroup> {
+        let mut groups: Vec<ReadGroup> = Vec::new();
         for (position, (_, range)) in ordered.iter().enumerate() {
             if let Some((span, members)) = groups.last_mut() {
                 let end = span.end.max(range.end);
@@ -859,6 +946,37 @@ impl TieredReadAt {
             groups.push((range.clone(), position..position + 1));
         }
         groups
+    }
+
+    fn pair_groups(
+        groups: Vec<ReadGroup>,
+        entry: u64,
+        max_blocks: u64,
+        gap_bytes: u64,
+    ) -> impl Iterator<Item = (ReadGroup, Option<ReadGroup>)> {
+        let mut groups = groups.into_iter().peekable();
+        let mut covered_end = 0;
+        std::iter::from_fn(move || {
+            let group = groups.next()?;
+            let left = group.0.end.div_ceil(entry);
+            // A request larger than a batch is a group on its own. Later
+            // groups can be nested in it. Never bridge a page already
+            // requested anywhere in this batch, even if it is a cache hit.
+            covered_end = covered_end.max(left);
+            let other = groups.next_if(|(next, _)| {
+                let right = next.start / entry;
+                let blocks = next.end.div_ceil(entry) - group.0.start / entry;
+                left == covered_end
+                    && left < right
+                    && blocks <= max_blocks
+                    && (right - left) * entry <= gap_bytes
+                    && right - left <= blocks / 3
+            });
+            if let Some((next, _)) = &other {
+                covered_end = next.end.div_ceil(entry);
+            }
+            Some((group, other))
+        })
     }
 
     async fn read_ranges(
@@ -882,42 +1000,65 @@ impl TieredReadAt {
 
         let slots = Semaphore::new(concurrency);
         let slots = &slots;
-        let mut pending = stream::iter(Self::group_ranges(&ordered, self.entry_bytes as u64))
-            .map(|(range, members)| async move {
+        let entry = self.entry_bytes as u64;
+        let max_blocks = if self.gap_bytes >= entry {
+            self.max_batch_blocks()
+        } else {
+            0
+        };
+        let windows = Self::pair_groups(
+            Self::group_ranges(&ordered, entry),
+            entry,
+            max_blocks,
+            self.gap_bytes,
+        );
+        let mut pending = stream::iter(windows)
+            .map(|((range, members), other)| async move {
                 let start = range.start;
-                (start, members, self.read(range, alignment, slots).await)
+                let (data, second) = if let Some((next, more)) = other {
+                    let base = next.start;
+                    let (a, b) = self.read_pair(range, next, alignment, slots).await?;
+                    (a, Some((base, more, b)))
+                } else {
+                    (self.read(range, alignment, slots, None).await?, None)
+                };
+                VortexResult::Ok(((start, members, data), second))
             })
             .buffer_unordered(concurrency);
-        while let Some((start, members, result)) = pending.next().await {
-            let data = result?;
-            let members = &ordered[members];
-            let mut scatter = |base: u64,
-                               bytes: &ByteBuffer,
-                               ranges: &[(usize, Range<u64>)]|
-             -> VortexResult<()> {
-                for (ordinal, range) in ranges {
-                    let from = usize::try_from(range.start - base)?;
-                    let to = usize::try_from(range.end - base)?;
-                    output[*ordinal] =
-                        BufferHandle::new_host(bytes.slice_unaligned(from..to).aligned(alignment));
+        while let Some(result) = pending.next().await {
+            let (first, second) = result?;
+            for (start, members, data) in std::iter::once(first).chain(second) {
+                let members = &ordered[members];
+                let mut scatter = |base: u64,
+                                   bytes: &ByteBuffer,
+                                   ranges: &[(usize, Range<u64>)]|
+                 -> VortexResult<()> {
+                    for (ordinal, range) in ranges {
+                        let from = usize::try_from(range.start - base)?;
+                        let to = usize::try_from(range.end - base)?;
+                        output[*ordinal] = BufferHandle::new_host(
+                            bytes.slice_unaligned(from..to).aligned(alignment),
+                        );
+                    }
+                    Ok(())
+                };
+                if self.entry_bytes == self.cache.options.block_bytes || members.len() == 1 {
+                    scatter(start, &data, members)?;
+                    continue;
                 }
-                Ok(())
-            };
-            if self.entry_bytes == self.cache.options.block_bytes || members.len() == 1 {
-                scatter(start, &data, members)?;
-                continue;
-            }
-            // Verify each entry once per batch. Split sparse output at the
-            // original block boundaries so a few slices do not pin the gaps.
-            for (span, group) in Self::group_ranges(members, self.cache.options.block_bytes as u64)
-            {
-                let from = usize::try_from(span.start - start)?;
-                let to = usize::try_from(span.end - start)?;
-                if to - from < data.len() / 2 {
-                    let compact = ByteBuffer::copy_from_aligned(&data[from..to], alignment);
-                    scatter(span.start, &compact, &members[group])?;
-                } else {
-                    scatter(start, &data, &members[group])?;
+                // Verify each entry once per batch. Split sparse output at the
+                // original block boundaries so a few slices do not pin the gaps.
+                for (span, group) in
+                    Self::group_ranges(members, self.cache.options.block_bytes as u64)
+                {
+                    let from = usize::try_from(span.start - start)?;
+                    let to = usize::try_from(span.end - start)?;
+                    if to - from < data.len() / 2 {
+                        let compact = ByteBuffer::copy_from_aligned(&data[from..to], alignment);
+                        scatter(span.start, &compact, &members[group])?;
+                    } else {
+                        scatter(start, &data, &members[group])?;
+                    }
                 }
             }
         }
@@ -1009,7 +1150,7 @@ impl VortexReadAt for TieredReadAt {
             (reader.authorize)().await?;
             let range = reader.checked_range(offset, length)?;
             let slots = Semaphore::new(reader.concurrency());
-            let data = reader.read(range, alignment, &slots).await?;
+            let data = reader.read(range, alignment, &slots, None).await?;
             (reader.authorize)().await?;
             Ok(BufferHandle::new_host(data))
         })
