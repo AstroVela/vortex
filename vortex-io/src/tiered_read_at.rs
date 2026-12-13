@@ -44,8 +44,6 @@ use parking_lot::Mutex;
 use ring::digest;
 use slatedb_common::single_flight::SingleFlight;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -161,7 +159,6 @@ pub struct TieredReadCache {
     in_flight: SingleFlight<Vec<u8>, Bytes>,
     remote_bytes: Arc<Semaphore>,
     remote_requests: Arc<Semaphore>,
-    origin_available: Notify,
     sources: Mutex<HashMap<usize, Weak<SourceSlots>>>,
     options: TieredReadOptions,
     runtime: Handle,
@@ -245,7 +242,6 @@ impl TieredReadCache {
             in_flight: SingleFlight::new(),
             remote_bytes: Arc::new(Semaphore::new(options.in_flight_bytes)),
             remote_requests: Arc::new(Semaphore::new(options.concurrency.get())),
-            origin_available: Notify::new(),
             sources: Mutex::default(),
             options,
             runtime: Handle::current(),
@@ -304,8 +300,9 @@ impl TieredReadCache {
     /// at a time on both fills and hits. Different entry sizes never share data.
     ///
     /// `entry_bytes` must be a power of two between the verification block size
-    /// and 1 MiB and fit the cache's RAM, in-flight and range budgets. The same
-    /// authorization and source requirements apply as for [`Self::reader`].
+    /// and 1 MiB and fit the cache's RAM, in-flight and range budgets. A
+    /// larger entry must fit one source read. The same authorization and
+    /// source requirements apply as for [`Self::reader`].
     pub fn reader_with_entry_size(
         self: &Arc<Self>,
         object: TieredObject,
@@ -320,6 +317,15 @@ impl TieredReadCache {
                 && entry_bytes <= self.options.in_flight_bytes
                 && entry_bytes <= self.options.max_range_bytes,
             "Invalid tiered cache entry size"
+        );
+        // Grouping is only useful when the origin can supply an entire
+        // entry in one request. Never split or downsize a grouped entry.
+        vortex_ensure!(
+            entry_bytes == self.options.block_bytes
+                || source
+                    .max_read_size()
+                    .is_none_or(|limit| entry_bytes <= limit.get()),
+            "Grouped cache entry exceeds the source read limit"
         );
         vortex_ensure!(
             !source.uses_tiered_cache(),
@@ -516,68 +522,6 @@ pub struct TieredReadAt {
     verify: Arc<BlockVerifier>,
 }
 
-// Limit a single dispatch, not the time a reader waits for authorization.
-// The registration outlives a cancelled attachment until its I/O settles.
-struct OriginPermits {
-    permits: Option<[OwnedSemaphorePermit; 3]>,
-    _registration: Arc<SourceSlots>,
-    cache: Arc<TieredReadCache>,
-}
-
-impl Drop for OriginPermits {
-    fn drop(&mut self) {
-        drop(self.permits.take());
-        self.cache.origin_available.notify_waiters();
-    }
-}
-
-// read_at_bounded splits a cache fill at the source limit. Its size and final
-// check come from the pinned view. Only the actual I/O can outlive the caller.
-struct CacheOrigin(TieredReadAt);
-
-impl VortexReadAt for CacheOrigin {
-    fn max_read_size(&self) -> Option<NonZeroUsize> {
-        self.0.source.max_read_size()
-    }
-
-    fn concurrency(&self) -> usize {
-        self.0.concurrency()
-    }
-
-    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
-        self.0.read_authorization()
-    }
-
-    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
-        self.0.size()
-    }
-
-    fn read_at(
-        &self,
-        offset: u64,
-        length: usize,
-        alignment: Alignment,
-    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        let reader = self.0.clone();
-        async move {
-            let permits = reader.reserve_origin(u32::try_from(length)?).await?;
-            let runtime = &reader.cache.runtime;
-            let read = {
-                let _guard = runtime.enter();
-                reader.source.read_at(offset, length, alignment)
-            };
-            let task = runtime.spawn(async move {
-                let (_permits, _source) = (permits, reader.source);
-                let bytes = read.await?.try_into_host()?.await?;
-                VortexResult::Ok(BufferHandle::new_host(bytes))
-            });
-            task.await
-                .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))?
-        }
-        .boxed()
-    }
-}
-
 struct BlockRequest {
     block: u64,
     key: Vec<u8>,
@@ -677,52 +621,6 @@ impl TieredReadAt {
         (limit / self.entry_bytes as u64).max(1)
     }
 
-    fn try_reserve_origin(&self, length: u32) -> Option<OriginPermits> {
-        // Serialize the three non-blocking acquisitions. A competing reader
-        // must not wait on a partial reservation that is about to roll back.
-        let _registry = self.cache.sources.lock();
-        let permits = [
-            Arc::clone(&self.source_slots.permits)
-                .try_acquire_owned()
-                .ok()?,
-            Arc::clone(&self.cache.remote_requests)
-                .try_acquire_owned()
-                .ok()?,
-            Arc::clone(&self.cache.remote_bytes)
-                .try_acquire_many_owned(length)
-                .ok()?,
-        ];
-        Some(OriginPermits {
-            permits: Some(permits),
-            _registration: Arc::clone(&self.source_slots),
-            cache: Arc::clone(&self.cache),
-        })
-    }
-
-    async fn reserve_origin(&self, length: u32) -> VortexResult<OriginPermits> {
-        // Authorization may itself need I/O. Don't await it under any
-        // shared permit, and don't carry a successful check across a wait.
-        loop {
-            // notified() observes notify_waiters() even before its first poll.
-            let wake = self.cache.origin_available.notified();
-            let available = {
-                let _registry = self.cache.sources.lock();
-                self.source_slots.permits.available_permits() > 0
-                    && self.cache.remote_requests.available_permits() > 0
-                    && self.cache.remote_bytes.available_permits() >= length as usize
-            };
-            if !available {
-                wake.await;
-                continue;
-            }
-            (self.authorize)().await?;
-            if let Some(permits) = self.try_reserve_origin(length) {
-                return Ok(permits);
-            }
-            wake.await;
-        }
-    }
-
     async fn fetch_blocks(
         &self,
         requests: &[BlockRequest],
@@ -738,15 +636,51 @@ impl TieredReadAt {
             .acquire()
             .await
             .map_err(|e| vortex_err!("Vortex tiered source slots: {e}"))?;
-        let buffer = read_at_bounded(
-            &CacheOrigin(self.clone()),
-            offset,
-            length,
-            Alignment::none(),
-        )
-        .await?
-        .try_into_host()?
-        .await?;
+        let source_slot = Arc::clone(&self.source_slots.permits)
+            .acquire_owned()
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered attachment slots: {e}"))?;
+        let request = Arc::clone(&self.cache.remote_requests)
+            .acquire_owned()
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered read slots: {e}"))?;
+        let bytes = Arc::clone(&self.cache.remote_bytes)
+            .acquire_many_owned(u32::try_from(length)?)
+            .await
+            .map_err(|e| vortex_err!("Vortex tiered read budget: {e}"))?;
+        let grouped = self.entry_bytes > self.cache.options.block_bytes;
+        let reader = self.clone();
+        // A source can have I/O that outlives a dropped future (such as a blocking file
+        // read). Once dispatched, keep the permits and the pinned reader until it settles.
+        let buffer = self
+            .cache
+            .runtime
+            .spawn(async move {
+                let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
+                // Keep the registration even if the cancelled caller drops
+                // the last attachment and immediately reattaches this source.
+                let _attachment = reader.source_slots;
+                (reader.authorize)().await?;
+                let buffer = if !grouped {
+                    read_at_bounded(reader.source.as_ref(), offset, length, Alignment::none())
+                        .await?
+                } else {
+                    vortex_ensure!(
+                        reader
+                            .source
+                            .max_read_size()
+                            .is_none_or(|limit| length <= limit.get()),
+                        "Grouped cache fill exceeds the source read limit"
+                    );
+                    reader
+                        .source
+                        .read_at(offset, length, Alignment::none())
+                        .await?
+                };
+                buffer.try_into_host()?.await
+            })
+            .await
+            .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()
