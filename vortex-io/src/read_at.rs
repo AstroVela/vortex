@@ -194,21 +194,27 @@ pub async fn read_at_bounded(
     length: usize,
     alignment: Alignment,
 ) -> VortexResult<BufferHandle> {
-    read_at_bounded_with_scope(reader, offset, length, alignment, None).await
+    let (buffer, split) =
+        read_at_bounded_with_scope(reader, offset, length, alignment, None).await?;
+    if split && let Some(authorize) = reader.read_authorization() {
+        authorize().await?;
+    }
+    Ok(buffer)
 }
 
 // A tiered caller supplies the sealed size and the combined authorization
 // of the pinned read view and the source, including cancellation checks.
+// The caller must reauthorize a split result after releasing source permits.
 pub(crate) async fn read_at_bounded_with_scope(
     reader: &dyn VortexReadAt,
     offset: u64,
     length: usize,
     alignment: Alignment,
     sealed: Option<(u64, &ReadAuthorization)>,
-) -> VortexResult<BufferHandle> {
+) -> VortexResult<(BufferHandle, bool)> {
     check_read_allocation(length, alignment)?;
     let Some(cap) = reader.max_read_size().filter(|cap| length > cap.get()) else {
-        return reader.read_at(offset, length, alignment).await;
+        return Ok((reader.read_at(offset, length, alignment).await?, false));
     };
     let end = offset
         .checked_add(u64::try_from(length)?)
@@ -235,12 +241,7 @@ pub(crate) async fn read_at_bounded_with_scope(
         part.copy_from_slice(buffer.as_slice());
         position += part.len() as u64;
     }
-    if let Some((_, authorize)) = sealed {
-        authorize().await?;
-    } else if let Some(authorize) = reader.read_authorization() {
-        authorize().await?;
-    }
-    Ok(BufferHandle::new_host(output.freeze()))
+    Ok((BufferHandle::new_host(output.freeze()), true))
 }
 
 pub(crate) fn check_read_allocation(length: usize, alignment: Alignment) -> VortexResult<()> {

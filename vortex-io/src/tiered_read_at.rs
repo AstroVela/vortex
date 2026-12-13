@@ -644,11 +644,14 @@ impl TieredReadAt {
         // between parts, but never abandons already dispatched source I/O.
         let reader = self.clone();
         let (demand, cancelled) = watch::channel(());
-        let buffer = self
+        let (buffer, split) = self
             .cache
             .runtime
             .spawn(async move {
                 let (_source_slot, _request, _bytes) = (source_slot, request, bytes);
+                // Keep the registry entry alive even if the last attachment
+                // is dropped and the same source is immediately reattached.
+                let _attachment = reader.source_slots;
                 let authorize = reader.authorize;
                 let check = move || {
                     let authorize = Arc::clone(&authorize);
@@ -669,20 +672,23 @@ impl TieredReadAt {
                     .boxed()
                 };
                 check().await?;
-                read_at_bounded_with_scope(
+                let (handle, split) = read_at_bounded_with_scope(
                     reader.source.as_ref(),
                     offset,
                     length,
                     Alignment::none(),
                     Some((reader.size, &check)),
                 )
-                .await?
-                .try_into_host()?
-                .await
+                .await?;
+                let bytes = handle.try_into_host()?.await?;
+                VortexResult::Ok((bytes, split))
             })
             .await
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
         drop(demand);
+        if split {
+            (self.authorize)().await?;
+        }
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
         requests
             .iter()
