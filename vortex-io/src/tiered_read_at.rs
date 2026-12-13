@@ -110,6 +110,7 @@ pub type BlockVerifier = dyn Fn(u64, &[u8]) -> VortexResult<()> + Send + Sync;
 pub struct TieredReadScope {
     domain: Arc<str>,
     authorize: Arc<ReadAuthorization>,
+    coalesce_gaps: bool,
 }
 
 impl std::fmt::Debug for TieredReadScope {
@@ -129,7 +130,23 @@ impl TieredReadScope {
             let authorize = Arc::clone(&authorize);
             Compat::new(async move { authorize().await }).boxed()
         });
-        Ok(Self { domain, authorize })
+        Ok(Self {
+            domain,
+            authorize,
+            coalesce_gaps: false,
+        })
+    }
+
+    /// Allow a multi-range read to join two missing runs across one unrequested gap.
+    ///
+    /// Only enable this when the view can read and verify the intervening bytes.
+    /// Both the source's coalescing distance and half the actual missing bytes
+    /// bound the gap. Gap blocks are verified but never returned or cached.
+    /// The default is to fetch only requested cache entries.
+    #[must_use]
+    pub fn with_gap_coalescing(mut self) -> Self {
+        self.coalesce_gaps = true;
+        self
     }
 
     /// Return the sharing domain for caches layered above the block cache.
@@ -335,11 +352,19 @@ impl TieredReadCache {
             !object.versioned_uri.is_empty() && !object.integrity.is_empty(),
             "Tiered reads require an object version and integrity digest"
         );
-        let authorize = combine_read_authorization(
-            Some(object.access.read_authorization()),
-            source.read_authorization(),
-        )
-        .ok_or_else(|| vortex_err!("Tiered read requires an authorization"))?;
+        // A source may forward this very scope's callback. Check it once
+        // per boundary, retaining both checks for distinct authorizations.
+        let scope = object.access.read_authorization();
+        let origin = source
+            .read_authorization()
+            .filter(|check| !Arc::ptr_eq(check, &scope));
+        let authorize = combine_read_authorization(Some(scope), origin)
+            .ok_or_else(|| vortex_err!("Tiered read requires an authorization"))?;
+        let gap_bytes = if object.access.coalesce_gaps {
+            source.coalesce_config().map_or(0, |config| config.distance)
+        } else {
+            0
+        };
         let mut hash = digest::Context::new(&digest::SHA256);
         hash.update(b"vortex-tiered-read-v1");
         for part in [object.access.domain, object.versioned_uri, object.integrity] {
@@ -363,6 +388,7 @@ impl TieredReadCache {
             uri: uri.into(),
             size: object.size,
             entry_bytes,
+            gap_bytes,
             authorize,
             source,
             source_slots,
@@ -516,6 +542,7 @@ pub struct TieredReadAt {
     // Addressing and single-flight operate on cache entries. Only the
     // verifier splits them back into the original authenticated blocks.
     entry_bytes: usize,
+    gap_bytes: u64,
     authorize: Arc<ReadAuthorization>,
     source: Arc<dyn VortexReadAt>,
     source_slots: Arc<SourceSlots>,
@@ -699,6 +726,9 @@ impl TieredReadAt {
             .map_err(|e| vortex_err!("Vortex origin read task failed: {e}"))??;
         drop(demand);
         vortex_ensure!(buffer.len() == length, "Short read from the pinned object");
+        // Validate the entire physical response before any requested entry
+        // can be published, including bytes read only to bridge a gap.
+        self.verify_entry(offset, buffer.as_slice())?;
         requests
             .iter()
             .map(|request| {
@@ -706,7 +736,6 @@ impl TieredReadAt {
                 let start = usize::try_from(range.start - offset)?;
                 let end = usize::try_from(range.end - offset)?;
                 let block = &buffer.as_slice()[start..end];
-                self.verify_entry(range.start, block)?;
                 // The source may return a slice of a much larger allocation, even for one block.
                 Ok(Bytes::copy_from_slice(block))
             })
@@ -730,7 +759,12 @@ impl TieredReadAt {
         }
     }
 
-    async fn serve_window(&self, mut requests: mpsc::Receiver<BlockRequest>, slots: &Semaphore) {
+    async fn serve_window(
+        &self,
+        mut requests: mpsc::Receiver<BlockRequest>,
+        slots: &Semaphore,
+        gap: &Range<u64>,
+    ) {
         let max_blocks = self.max_batch_blocks();
         while let Some(first) = requests.recv().await {
             let mut pending = vec![first];
@@ -758,18 +792,46 @@ impl TieredReadAt {
                     batches.push(vec![request]);
                 }
             }
+            // The gap is between two requested runs, never across a hit
+            // or another reader's in-flight block. Recheck the byte ratio
+            // against the actual misses on both sides after cache lookup.
+            if !gap.is_empty()
+                && let Some(i) = batches.windows(2).position(|pair| {
+                    let left = &pair[0];
+                    let right = &pair[1];
+                    let first = left[0].block;
+                    let last = right[right.len() - 1].block;
+                    let span = self.block_range(last).end - self.block_range(first).start;
+                    left[left.len() - 1].block + 1 == gap.start
+                        && right[0].block == gap.end
+                        && last - first < max_blocks
+                        && 3 * (gap.end - gap.start) * self.entry_bytes as u64 <= span
+                })
+            {
+                let right = batches.remove(i + 1);
+                batches[i].extend(right);
+            }
             stream::iter(batches)
                 .for_each_concurrent(self.concurrency(), |batch| self.fill_blocks(batch, slots))
                 .await;
         }
     }
 
-    async fn load_window(&self, blocks: Range<u64>, slots: &Semaphore) -> VortexResult<Vec<Bytes>> {
+    async fn load_window(
+        &self,
+        blocks: Range<u64>,
+        slots: &Semaphore,
+        gap: &Range<u64>,
+    ) -> VortexResult<Vec<Bytes>> {
         let (requests, pending) = mpsc::channel(usize::try_from(blocks.end - blocks.start)?);
-        let loads = future::try_join_all(blocks.map(|block| self.load_block(block, &requests)));
+        let loads = future::try_join_all(
+            blocks
+                .filter(|block| !gap.contains(block))
+                .map(|block| self.load_block(block, &requests)),
+        );
         // Poll the single-flight leaders first to queue adjacent misses. Both sides belong to the
         // read, so dropping it releases the leaders and lets other readers elect their own.
-        match future::select(pin!(loads), pin!(self.serve_window(pending, slots))).await {
+        match future::select(pin!(loads), pin!(self.serve_window(pending, slots, gap))).await {
             Either::Left((result, _)) => result,
             Either::Right(_) => Err(vortex_err!("Tiered block request queue closed early")),
         }
@@ -791,6 +853,7 @@ impl TieredReadAt {
         range: Range<u64>,
         alignment: Alignment,
         slots: &Semaphore,
+        gap: &Range<u64>,
     ) -> VortexResult<ByteBuffer> {
         let Range { start: offset, end } = range;
         let length = usize::try_from(end - offset)?;
@@ -803,7 +866,7 @@ impl TieredReadAt {
         let first = offset / block_bytes;
         let last = (end - 1) / block_bytes;
         if first == last {
-            let data = self.load_window(first..first + 1, slots).await?;
+            let data = self.load_window(first..first + 1, slots, gap).await?;
             let start = usize::try_from(offset % block_bytes)?;
             // A sparse result must not pin a much larger cache entry after eviction.
             if self.entry_bytes > self.cache.options.block_bytes && length < data[0].len() / 2 {
@@ -820,12 +883,12 @@ impl TieredReadAt {
         let mut pending = stream::iter((first..=last).step_by(window_blocks))
             .map(|start| async move {
                 let end = (start + window_blocks as u64).min(last + 1);
-                let blocks = self.load_window(start..end, slots).await;
+                let blocks = self.load_window(start..end, slots, gap).await;
                 (start..end, blocks)
             })
             .buffer_unordered(self.concurrency());
         while let Some((ordinals, blocks)) = pending.next().await {
-            for (block, bytes) in ordinals.zip(blocks?) {
+            for (block, bytes) in ordinals.filter(|block| !gap.contains(block)).zip(blocks?) {
                 let block_start = block * block_bytes;
                 let begin = offset.max(block_start);
                 let limit = end.min(block_start + bytes.len() as u64);
@@ -882,13 +945,49 @@ impl TieredReadAt {
 
         let slots = Semaphore::new(concurrency);
         let slots = &slots;
-        let mut pending = stream::iter(Self::group_ranges(&ordered, self.entry_bytes as u64))
-            .map(|(range, members)| async move {
+        let entry = self.entry_bytes as u64;
+        let mut groups = Self::group_ranges(&ordered, entry).into_iter().peekable();
+        let max_blocks = if self.gap_bytes >= entry {
+            self.max_batch_blocks()
+        } else {
+            0
+        };
+        let windows = std::iter::from_fn(|| {
+            let (mut range, mut members) = groups.next()?;
+            let mut gap = 0..0;
+            if max_blocks >= 3
+                && let Some((next, _)) = groups.peek()
+            {
+                let left = range.end.div_ceil(entry);
+                let right = next.start / entry;
+                let blocks = next.end.div_ceil(entry) - range.start / entry;
+                // Pair whole groups only. A source or cache budget must
+                // never force a contiguous run to split to make room.
+                if left < right
+                    && (right - left) * entry <= self.gap_bytes
+                    && blocks <= max_blocks
+                    && (right - left) <= blocks / 3
+                    && let Some((next, more)) = groups.next()
+                {
+                    gap = left..right;
+                    range.end = next.end;
+                    members.end = more.end;
+                }
+            }
+            Some((range, members, gap))
+        });
+        let mut pending = stream::iter(windows)
+            .map(|(range, members, gap)| async move {
                 let start = range.start;
-                (start, members, self.read(range, alignment, slots).await)
+                (
+                    start,
+                    members,
+                    gap.is_empty(),
+                    self.read(range, alignment, slots, &gap).await,
+                )
             })
             .buffer_unordered(concurrency);
-        while let Some((start, members, result)) = pending.next().await {
+        while let Some((start, members, dense, result)) = pending.next().await {
             let data = result?;
             let members = &ordered[members];
             let mut scatter = |base: u64,
@@ -903,7 +1002,7 @@ impl TieredReadAt {
                 }
                 Ok(())
             };
-            if self.entry_bytes == self.cache.options.block_bytes || members.len() == 1 {
+            if (dense && self.entry_bytes == self.cache.options.block_bytes) || members.len() == 1 {
                 scatter(start, &data, members)?;
                 continue;
             }
@@ -1009,7 +1108,7 @@ impl VortexReadAt for TieredReadAt {
             (reader.authorize)().await?;
             let range = reader.checked_range(offset, length)?;
             let slots = Semaphore::new(reader.concurrency());
-            let data = reader.read(range, alignment, &slots).await?;
+            let data = reader.read(range, alignment, &slots, &(0..0)).await?;
             (reader.authorize)().await?;
             Ok(BufferHandle::new_host(data))
         })

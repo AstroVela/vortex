@@ -55,6 +55,8 @@ struct Origin {
     detach: AtomicBool,
     concurrency: usize,
     read_limit: Option<NonZeroUsize>,
+    coalesce: Option<CoalesceConfig>,
+    authorize: Option<Arc<ReadAuthorization>>,
 }
 
 impl Origin {
@@ -80,6 +82,8 @@ impl Origin {
             detach: AtomicBool::new(false),
             concurrency,
             read_limit,
+            coalesce: None,
+            authorize: None,
         })
     }
 
@@ -151,6 +155,14 @@ impl Origin {
 }
 
 impl VortexReadAt for Origin {
+    fn coalesce_config(&self) -> Option<CoalesceConfig> {
+        self.coalesce
+    }
+
+    fn read_authorization(&self) -> Option<Arc<ReadAuthorization>> {
+        self.authorize.clone()
+    }
+
     fn max_read_size(&self) -> Option<NonZeroUsize> {
         self.read_limit
     }
@@ -1025,4 +1037,144 @@ async fn revoking_a_queued_fill_stops_the_worker_before_dispatch() -> VortexResu
         .ok_or_else(|| vortex_err!("Outstanding reader"))?
         .close()
         .await
+}
+
+fn sparse_origin(distance: usize, size: usize) -> Arc<Origin> {
+    let mut source = Origin::with_concurrency(1);
+    let inner = Arc::get_mut(&mut source).expect("new source");
+    inner.coalesce = Some(CoalesceConfig::new(distance as u64, (8 * BLOCK) as u64));
+    inner.bytes = ByteBuffer::from(
+        (0..size)
+            .map(|i| u8::try_from(i % 251).expect("bounded byte"))
+            .collect::<Vec<_>>(),
+    );
+    source
+}
+
+#[tokio::test]
+async fn sparse_misses_verify_the_gap_without_caching_it() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    config.in_flight_bytes = 3 * BLOCK;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    let source = sparse_origin(BLOCK, 3 * BLOCK);
+    let (mut object, verify) = source.attachment("sparse", "v1")?;
+    object.access = object.access.with_gap_coalescing();
+    let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
+    let ranges = vec![((2 * BLOCK + 3) as u64, 5), (13, 8), (0, 0), (14, 1)];
+    let alignment = Alignment::new(64);
+    // Corrupt only the unrequested middle block. A failed fill must
+    // publish neither endpoint, so the retry reads all three blocks.
+    source.corrupt.store(true, Ordering::Release);
+    assert!(
+        reader
+            .read_many(ranges.clone(), alignment, 1)
+            .await
+            .is_err()
+    );
+    source.corrupt.store(false, Ordering::Release);
+    for _ in 0..2 {
+        let results = reader.read_many(ranges.clone(), alignment, 1).await?;
+        assert_eq!(results.len(), ranges.len());
+        for (data, &(offset, length)) in results.into_iter().zip(&ranges) {
+            assert!(data.is_aligned_to(alignment));
+            let start = usize::try_from(offset)?;
+            assert_eq!(
+                data.try_into_host()?.await?.as_slice(),
+                &source.bytes.as_slice()[start..start + length]
+            );
+        }
+    }
+    assert_eq!(*source.calls.lock(), [(0, 3 * BLOCK); 2]);
+    reader.read_at(BLOCK as u64, 1, alignment).await?;
+    assert_eq!(source.calls.lock()[2], (BLOCK as u64, BLOCK));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_batches_respect_source_budgets_short_tails_and_partial_hits() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    config.memory_bytes = 16 * BLOCK;
+    config.in_flight_bytes = 8 * BLOCK;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), config).await?);
+    let ranges = vec![(0, 1), ((2 * BLOCK) as u64, 1)];
+    for (version, distance, size, limit, opt_in) in [
+        ("default", BLOCK, 3 * BLOCK, 3 * BLOCK, false),
+        ("distance", BLOCK - 1, 3 * BLOCK, 3 * BLOCK, true),
+        ("limit", BLOCK, 3 * BLOCK, 2 * BLOCK, true),
+        ("short", BLOCK, 2 * BLOCK + 17, 3 * BLOCK, true),
+    ] {
+        let mut source = sparse_origin(distance, size);
+        Arc::get_mut(&mut source).expect("new source").read_limit = NonZeroUsize::new(limit);
+        let (mut object, verify) = source.attachment("sparse", version)?;
+        if opt_in {
+            object.access = object.access.with_gap_coalescing();
+        }
+        let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
+        reader
+            .read_many(ranges.clone(), Alignment::none(), 1)
+            .await?;
+        assert_eq!(
+            *source.calls.lock(),
+            [(0, BLOCK), ((2 * BLOCK) as u64, size - 2 * BLOCK)]
+        );
+    }
+    // Half of the first run is warm. Three blocks are missing in
+    // total, so reading two extra blocks would exceed the 50% limit.
+    let source = sparse_origin(2 * BLOCK, 6 * BLOCK);
+    let (mut object, verify) = source.attachment("sparse", "mixed")?;
+    object.access = object.access.with_gap_coalescing();
+    let reader = cache.reader(object, Arc::clone(&source) as _, verify)?;
+    reader.read_at(0, 1, Alignment::none()).await?;
+    reader
+        .read_many(
+            vec![(0, 2 * BLOCK), ((4 * BLOCK) as u64, 2 * BLOCK)],
+            Alignment::none(),
+            1,
+        )
+        .await?;
+    assert_eq!(
+        *source.calls.lock(),
+        [
+            (0, BLOCK),
+            (BLOCK as u64, BLOCK),
+            ((4 * BLOCK) as u64, 2 * BLOCK)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_identical_scope_callbacks_are_shared_at_each_boundary() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let cache = Arc::new(TieredReadCache::open(dir.path(), options()?).await?);
+    let checks = Arc::new(AtomicUsize::new(0));
+    for shared in [true, false] {
+        let mut source = Origin::new();
+        let (mut object, verify) =
+            source.attachment("checks", if shared { "first" } else { "second" })?;
+        let count = Arc::clone(&checks);
+        object.access = TieredReadScope::new(
+            "checks".into(),
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                future::ready(Ok(())).boxed()
+            }),
+        )?;
+        let check = object.access.read_authorization();
+        Arc::get_mut(&mut source).expect("new source").authorize = Some(if shared {
+            Arc::clone(&check)
+        } else {
+            // Even a wrapper around the same scope is a distinct check.
+            Arc::new(move || check())
+        });
+        let reader = cache.reader(object, source, verify)?;
+        let per_boundary = if shared { 1 } else { 2 };
+        reader.read_at(0, 1, Alignment::none()).await?;
+        assert_eq!(checks.swap(0, Ordering::Relaxed), 3 * per_boundary);
+        reader.read_at(0, 1, Alignment::none()).await?;
+        assert_eq!(checks.swap(0, Ordering::Relaxed), 2 * per_boundary);
+    }
+    Ok(())
 }
