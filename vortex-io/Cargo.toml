@@ -51,6 +51,7 @@ base16ct = { workspace = true, features = ["alloc"], optional = true }
 # Pin the release whose file device opens silently.
 foyer = { version = "=0.22.3", features = ["serde"], optional = true }
 foyer-storage = { version = "=0.22.3", optional = true }
+mixtrics = { version = "=0.2.6", optional = true }
 ring = { workspace = true, optional = true }
 slatedb-common = { version = "=0.18.1", optional = true }
 # Smol is our default impl, so we don't want it to be optional, but it cannot be part of wasm
@@ -70,7 +71,7 @@ tokio = { workspace = true, features = ["full"] }
 
 [features]
 object_store = ["dep:object_store", "dep:url", "vortex-error/object_store"]
-tiered-cache = ["bytes/serde", "dep:base16ct", "dep:foyer", "dep:foyer-storage", "dep:ring", "dep:rustix", "dep:slatedb-common"]
+tiered-cache = ["bytes/serde", "dep:base16ct", "dep:foyer", "dep:foyer-storage", "dep:mixtrics", "dep:ring", "dep:rustix", "dep:slatedb-common"]
 tokio = ["tokio/fs", "tokio/rt-multi-thread"]
 
 [lints]
