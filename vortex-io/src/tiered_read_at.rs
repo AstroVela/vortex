@@ -30,9 +30,12 @@ use async_fs::unix::DirBuilderExt;
 use bytes::Bytes;
 use foyer::BlockEngineConfig;
 use foyer::DeviceBuilder;
+use foyer::Event;
+use foyer::EventListener;
 use foyer::HybridCache;
 use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
+use foyer::Source;
 use foyer_storage::FileDeviceBuilder;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -166,6 +169,60 @@ impl TieredReadScope {
     }
 }
 
+/// Whole cache entries and their payload sizes, including short final entries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EntryCount {
+    /// Number of entries, irrespective of how many verification blocks they contain.
+    pub entries: u64,
+    /// Payload bytes, excluding keys, padding and gaps between entries.
+    pub bytes: u64,
+}
+
+impl EntryCount {
+    fn record(&mut self, value: &Bytes) {
+        self.entries = self.entries.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(value.len() as u64);
+    }
+}
+
+/// Cumulative activity since opening one cache, shared by all its readers.
+///
+/// Count each verified hit or published fill once. Coalesced reads can resolve
+/// multiple entries. Single-flight waiters share the leader's resolution.
+/// Failed verifications and bytes fetched only to bridge gaps are excluded.
+/// A resolved entry counts even if its consumer subsequently cancels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TieredReadStats {
+    /// Verified entries served from memory.
+    pub memory_hits: EntryCount,
+    /// Verified entries reported by Foyer as disk hits.
+    pub disk_hits: EntryCount,
+    /// Entries populated from the pinned source.
+    pub source_fills: EntryCount,
+    /// Memory evictions, excluding replacements, removals and clears.
+    pub memory_evictions: EntryCount,
+    /// Current memory weight including keys, sampled separately from the counters.
+    pub memory_used_bytes: usize,
+    /// Bytes read by Foyer's storage engine, including recovery and alignment.
+    pub device_read_bytes: usize,
+    /// Bytes written by Foyer's storage engine, including background writes.
+    pub device_write_bytes: usize,
+}
+
+#[derive(Default)]
+struct Counters(Mutex<TieredReadStats>);
+
+impl EventListener for Counters {
+    type Key = Vec<u8>;
+    type Value = Bytes;
+
+    fn on_leave(&self, reason: Event, _key: &Self::Key, value: &Self::Value) {
+        if reason == Event::Evict {
+            self.0.lock().memory_evictions.record(value);
+        }
+    }
+}
+
 /// One node's shared memory and disk block cache.
 ///
 /// Reuse the same instance for readers in the node. The directory is exclusive to
@@ -173,6 +230,7 @@ impl TieredReadScope {
 /// running through shutdown.
 pub struct TieredReadCache {
     blocks: BlockCache,
+    counters: Option<Arc<Counters>>,
     in_flight: SingleFlight<Vec<u8>, Bytes>,
     remote_bytes: Arc<Semaphore>,
     remote_requests: Arc<Semaphore>,
@@ -195,6 +253,33 @@ impl TieredReadCache {
     /// Its path must use real directories owned by this process or root, with writable
     /// ancestors protected by the sticky bit. Missing directories are created as owner-only.
     pub async fn open(directory: &Path, options: TieredReadOptions) -> VortexResult<Self> {
+        Self::open_inner(directory, options, None).await
+    }
+
+    /// Open as in [`Self::open`], enabling per-cache diagnostic counters.
+    pub async fn open_with_stats(
+        directory: &Path,
+        options: TieredReadOptions,
+    ) -> VortexResult<Self> {
+        Self::open_inner(directory, options, Some(Arc::default())).await
+    }
+
+    /// Snapshot optional counters. Sample between reads for consistent entry totals.
+    /// Storage engine I/O can continue in the background and may use the OS page cache.
+    pub fn stats(&self) -> Option<TieredReadStats> {
+        let mut stats = *self.counters.as_ref()?.0.lock();
+        stats.memory_used_bytes = self.blocks.memory().usage();
+        let device = self.blocks.statistics();
+        stats.device_read_bytes = device.disk_read_bytes();
+        stats.device_write_bytes = device.disk_write_bytes();
+        Some(stats)
+    }
+
+    async fn open_inner(
+        directory: &Path,
+        options: TieredReadOptions,
+        counters: Option<Arc<Counters>>,
+    ) -> VortexResult<Self> {
         vortex_ensure!(
             cfg!(unix),
             "Private tiered cache storage requires a Unix filesystem"
@@ -213,14 +298,18 @@ impl TieredReadCache {
         let directory = directory.to_owned();
         Compat::new(async move {
             // Recovery keeps its lock until initialization finishes, even if its caller cancels.
-            tokio::spawn(Self::open_storage(directory, options))
+            tokio::spawn(Self::open_storage(directory, options, counters))
                 .await
                 .map_err(|e| vortex_err!("Vortex cache startup task failed: {e}"))?
         })
         .await
     }
 
-    async fn open_storage(directory: PathBuf, options: TieredReadOptions) -> VortexResult<Self> {
+    async fn open_storage(
+        directory: PathBuf,
+        options: TieredReadOptions,
+        counters: Option<Arc<Counters>>,
+    ) -> VortexResult<Self> {
         let directory = prepare_cache_directory(directory).await?;
         let lock = open_private_cache_file(&directory.join("owner.lock"))?;
         lock.try_lock()
@@ -233,7 +322,11 @@ impl TieredReadCache {
             .with_capacity(options.disk_bytes)
             .build()
             .map_err(|e| vortex_err!("Cannot open Vortex cache device: {e}"))?;
-        let blocks = HybridCache::builder()
+        let mut builder = HybridCache::builder();
+        if let Some(counters) = &counters {
+            builder = builder.with_event_listener(counters.clone());
+        }
+        let blocks = builder
             .with_policy(HybridCachePolicy::WriteOnInsertion)
             .memory(options.memory_bytes)
             .with_shards(1)
@@ -256,6 +349,7 @@ impl TieredReadCache {
             .map_err(|e| vortex_err!("Cannot start Vortex tiered cache: {e}"))?;
         Ok(Self {
             blocks,
+            counters,
             in_flight: SingleFlight::new(),
             remote_bytes: Arc::new(Semaphore::new(options.in_flight_bytes)),
             remote_requests: Arc::new(Semaphore::new(options.concurrency.get())),
@@ -591,6 +685,9 @@ impl TieredReadAt {
         if let Some(entry) = self.cache.blocks.memory().get(&key)
             && self.valid_block(block, entry.value())
         {
+            if let Some(counters) = &self.cache.counters {
+                counters.0.lock().memory_hits.record(entry.value());
+            }
             return Ok(entry.value().clone());
         }
         self.cache
@@ -616,6 +713,16 @@ impl TieredReadAt {
         match self.cache.blocks.get(&request.key).await {
             Ok(Some(entry)) => {
                 if self.valid_block(request.block, entry.value()) {
+                    if let Some(counters) = &self.cache.counters {
+                        // get() only probes Foyer. A concurrent fill may have
+                        // populated RAM since our initial memory-only lookup.
+                        let mut stats = counters.0.lock();
+                        if entry.source() == Source::Disk {
+                            stats.disk_hits.record(entry.value());
+                        } else {
+                            stats.memory_hits.record(entry.value());
+                        }
+                    }
                     drop(request.response.send(Ok(entry.value().clone())));
                     return None;
                 }
@@ -747,6 +854,9 @@ impl TieredReadAt {
             Ok(blocks) => {
                 for (request, bytes) in requests.into_iter().zip(blocks) {
                     self.cache.blocks.insert(request.key, bytes.clone());
+                    if let Some(counters) = &self.cache.counters {
+                        counters.0.lock().source_fills.record(&bytes);
+                    }
                     drop(request.response.send(Ok(bytes)));
                 }
             }
