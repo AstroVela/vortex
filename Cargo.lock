@@ -10894,6 +10894,7 @@ dependencies = [
  "glob",
  "itertools 0.14.0",
  "kanal",
+ "mixtrics",
  "object_store 0.13.2",
  "oneshot 0.2.1",
  "parking_lot",

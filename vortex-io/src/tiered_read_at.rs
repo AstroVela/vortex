@@ -24,14 +24,14 @@ use std::pin::pin;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 #[cfg(unix)]
 use async_fs::unix::DirBuilderExt;
 use bytes::Bytes;
 use foyer::BlockEngineConfig;
 use foyer::DeviceBuilder;
-use foyer::Event;
-use foyer::EventListener;
 use foyer::HybridCache;
 use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
@@ -69,6 +69,8 @@ use crate::compat::Compat;
 use crate::read_at::check_concurrency;
 use crate::read_at::check_read_allocation;
 use crate::read_at::read_at_bounded;
+
+mod evictions;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -199,28 +201,22 @@ pub struct TieredReadStats {
     pub disk_hits: EntryCount,
     /// Entries populated from the pinned source.
     pub source_fills: EntryCount,
-    /// Memory evictions, excluding replacements, removals and clears.
-    pub memory_evictions: EntryCount,
+    /// Entries evicted from RAM, excluding replacements, removals and clears.
+    pub memory_evictions: u64,
     /// Current memory weight including keys, sampled separately from the counters.
     pub memory_used_bytes: usize,
-    /// Bytes read by Foyer's storage engine, including recovery and alignment.
-    pub device_read_bytes: usize,
-    /// Bytes written by Foyer's storage engine, including background writes.
-    pub device_write_bytes: usize,
+    /// Sum of buffer lengths of completed Foyer read requests, including
+    /// failed operations, alignment and recovery.
+    pub device_read_request_bytes: usize,
+    /// Sum of buffer lengths of completed Foyer write requests, including
+    /// failed operations, alignment and background writes.
+    pub device_write_request_bytes: usize,
 }
 
-#[derive(Default)]
-struct Counters(Mutex<TieredReadStats>);
-
-impl EventListener for Counters {
-    type Key = Vec<u8>;
-    type Value = Bytes;
-
-    fn on_leave(&self, reason: Event, _key: &Self::Key, value: &Self::Value) {
-        if reason == Event::Evict {
-            self.0.lock().memory_evictions.record(value);
-        }
-    }
+#[derive(Debug, Default)]
+struct Counters {
+    stats: Mutex<TieredReadStats>,
+    evictions_registered: AtomicBool,
 }
 
 /// One node's shared memory and disk block cache.
@@ -264,14 +260,16 @@ impl TieredReadCache {
         Self::open_inner(directory, options, Some(Arc::default())).await
     }
 
-    /// Snapshot optional counters. Sample between reads for consistent entry totals.
-    /// Storage engine I/O can continue in the background and may use the OS page cache.
+    /// Snapshot optional counters. Quiesce readers before comparing entry totals.
+    /// Usage and I/O are sampled separately. Storage work can continue in the
+    /// background. Device request sizes cannot establish successful transfer,
+    /// durability or physical media access.
     pub fn stats(&self) -> Option<TieredReadStats> {
-        let mut stats = *self.counters.as_ref()?.0.lock();
+        let mut stats = *self.counters.as_ref()?.stats.lock();
         stats.memory_used_bytes = self.blocks.memory().usage();
         let device = self.blocks.statistics();
-        stats.device_read_bytes = device.disk_read_bytes();
-        stats.device_write_bytes = device.disk_write_bytes();
+        stats.device_read_request_bytes = device.disk_read_bytes();
+        stats.device_write_request_bytes = device.disk_write_bytes();
         Some(stats)
     }
 
@@ -324,11 +322,19 @@ impl TieredReadCache {
             .map_err(|e| vortex_err!("Cannot open Vortex cache device: {e}"))?;
         let mut builder = HybridCache::builder();
         if let Some(counters) = &counters {
-            builder = builder.with_event_listener(counters.clone());
+            builder =
+                builder.with_metrics_registry(Box::new(evictions::Registry(Arc::clone(counters))));
         }
-        let blocks = builder
+        let memory = builder
             .with_policy(HybridCachePolicy::WriteOnInsertion)
-            .memory(options.memory_bytes)
+            .memory(options.memory_bytes);
+        if let Some(counters) = &counters {
+            vortex_ensure!(
+                counters.evictions_registered.load(Ordering::Relaxed),
+                "Foyer did not register its memory eviction counter"
+            );
+        }
+        let blocks = memory
             .with_shards(1)
             .with_hash_builder(BuildHasherDefault::<DefaultHasher>::default())
             .with_weighter(|key: &Vec<u8>, data: &Bytes| key.len() + data.len())
@@ -686,7 +692,7 @@ impl TieredReadAt {
             && self.valid_block(block, entry.value())
         {
             if let Some(counters) = &self.cache.counters {
-                counters.0.lock().memory_hits.record(entry.value());
+                counters.stats.lock().memory_hits.record(entry.value());
             }
             return Ok(entry.value().clone());
         }
@@ -716,7 +722,7 @@ impl TieredReadAt {
                     if let Some(counters) = &self.cache.counters {
                         // get() only probes Foyer. A concurrent fill may have
                         // populated RAM since our initial memory-only lookup.
-                        let mut stats = counters.0.lock();
+                        let mut stats = counters.stats.lock();
                         if entry.source() == Source::Disk {
                             stats.disk_hits.record(entry.value());
                         } else {
@@ -855,7 +861,7 @@ impl TieredReadAt {
                 for (request, bytes) in requests.into_iter().zip(blocks) {
                     self.cache.blocks.insert(request.key, bytes.clone());
                     if let Some(counters) = &self.cache.counters {
-                        counters.0.lock().source_fills.record(&bytes);
+                        counters.stats.lock().source_fills.record(&bytes);
                     }
                     drop(request.response.send(Ok(bytes)));
                 }

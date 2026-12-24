@@ -549,11 +549,11 @@ async fn stats_follow_verified_entries_across_a_restart() -> VortexResult<()> {
         let after = stats(&cache)?;
         assert_eq!(after.memory_hits, payload);
         assert_eq!(after.memory_used_bytes, size + 17 + 2 * BLOCK_KEY_BYTES);
-        assert_eq!(after.memory_evictions, EntryCount::default());
+        assert_eq!(after.memory_evictions, 0);
         if restart {
             assert_eq!(after.disk_hits, payload);
             assert_eq!(after.source_fills, EntryCount::default());
-            assert!(after.device_read_bytes > before.device_read_bytes);
+            assert!(after.device_read_request_bytes > before.device_read_request_bytes);
         } else {
             assert_eq!(after.disk_hits, EntryCount::default());
             assert_eq!(after.source_fills, payload);
@@ -582,14 +582,41 @@ async fn stats_separate_evictions_from_explicit_removals() -> VortexResult<()> {
     let reader = Origin::new().attach(&cache, "tenant", "v1")?;
     reader.read_at(0, 1, Alignment::none()).await?;
     reader.read_at(BLOCK as u64, 1, Alignment::none()).await?;
-    let evicted = EntryCount {
-        entries: 1,
-        bytes: BLOCK as u64,
-    };
-    assert_eq!(stats(&cache)?.memory_evictions, evicted);
+    assert_eq!(stats(&cache)?.memory_evictions, 1);
     cache.blocks.remove(&reader.block_key(1));
-    assert_eq!(stats(&cache)?.memory_evictions, evicted);
+    assert_eq!(stats(&cache)?.memory_evictions, 1);
     assert_eq!(stats(&cache)?.memory_used_bytes, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disk_promotion_counts_all_evictions_before_the_reader_returns() -> VortexResult<()> {
+    let dir = private_tempdir()?;
+    let mut config = options()?;
+    config.memory_bytes = 2 * (BLOCK + BLOCK_KEY_BYTES);
+    let source = Origin::new();
+    let cache = Arc::new(TieredReadCache::open_with_stats(dir.path(), config).await?);
+    let device = Arc::clone(cache.blocks.statistics());
+    let before = stats(&cache)?.device_write_request_bytes;
+    let dense = source.attach_with_entry_size(&cache, "scope", "v1", 2 * BLOCK)?;
+    dense.read_at(0, 1, Alignment::none()).await?;
+    drop(dense);
+    Arc::into_inner(cache)
+        .ok_or_else(|| vortex_err!("Outstanding reader"))?
+        .close()
+        .await?;
+    assert!(device.disk_write_bytes() > before);
+
+    let cache = Arc::new(TieredReadCache::open_with_stats(dir.path(), config).await?);
+    let sparse = source.attach(&cache, "scope", "v1")?;
+    sparse.read_at(0, BLOCK + 1, Alignment::none()).await?;
+    assert_eq!(stats(&cache)?.memory_evictions, 0);
+    let dense = source.attach_with_entry_size(&cache, "scope", "v1", 2 * BLOCK)?;
+    dense.read_at(0, 1, Alignment::none()).await?;
+    let snapshot = stats(&cache)?;
+    assert_eq!(snapshot.disk_hits.entries, 1);
+    assert_eq!(snapshot.memory_evictions, 2);
+    assert_eq!(snapshot.memory_used_bytes, 2 * BLOCK + BLOCK_KEY_BYTES);
     Ok(())
 }
 
