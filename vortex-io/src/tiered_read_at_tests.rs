@@ -573,6 +573,73 @@ fn stats(cache: &TieredReadCache) -> VortexResult<TieredReadStats> {
         .ok_or_else(|| vortex_err!("Missing statistics"))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclamation_preserves_only_the_reused_entry_across_restart() -> VortexResult<()> {
+    const ENTRY: usize = 256 * 1024;
+    let config = TieredReadOptions {
+        in_flight_bytes: ENTRY,
+        max_range_bytes: ENTRY,
+        memory_bytes: 4 * ENTRY,
+        ..options()?
+    };
+    let source = sparse_origin(0, 52 * ENTRY);
+    for diagnostic in [false, true] {
+        let dir = private_tempdir()?;
+        let cache =
+            Arc::new(TieredReadCache::open_with_reinsertion(dir.path(), config, diagnostic).await?);
+        let reader = source.attach_with_entry_size(&cache, "test", "v1", ENTRY)?;
+        // Three full regions consume the clean reserve on entering the fourth.
+        // The first two entries share a victim region. Revisit only the first.
+        for i in 0..52 {
+            reader
+                .read_at((i * ENTRY) as u64, 1, Alignment::none())
+                .await?;
+            cache.blocks.storage().wait().await;
+            if i == 32 || i == 39 {
+                reader.read_at(0, 1, Alignment::none()).await?;
+            }
+        }
+        drop(reader);
+        let closed = Arc::into_inner(cache)
+            .ok_or_else(|| vortex_err!("Outstanding reader"))?
+            .close_with_stats()
+            .await?;
+        if diagnostic {
+            let snapshot = closed.ok_or_else(|| vortex_err!("Missing counters"))?;
+            assert_eq!(snapshot.source_fills.entries, 52);
+            assert_eq!(snapshot.memory_hits.entries + snapshot.disk_hits.entries, 2);
+            let reuse = snapshot
+                .reinsertion
+                .ok_or_else(|| vortex_err!("Missing decisions"))?;
+            assert!(reuse.examined > 1);
+            assert_eq!(reuse.selected, 1);
+            assert_eq!(reuse.submitted, 1);
+            assert_eq!(reuse.selected_aligned_bytes, (ENTRY + BLOCK) as u64);
+            assert!(snapshot.device_write_request_bytes > 52 * ENTRY);
+        } else {
+            assert!(closed.is_none());
+        }
+        let cache = Arc::new(TieredReadCache::open_with_stats(dir.path(), config).await?);
+        let reader = source.attach_with_entry_size(&cache, "test", "v1", ENTRY)?;
+        reader.read_at(0, 1, Alignment::none()).await?;
+        assert_eq!(stats(&cache)?.disk_hits.entries, 1);
+        // Later entries in the destination region must still recover.
+        reader
+            .read_at((51 * ENTRY) as u64, 1, Alignment::none())
+            .await?;
+        assert_eq!(stats(&cache)?.disk_hits.entries, 2);
+        reader.read_at(ENTRY as u64, 1, Alignment::none()).await?;
+        assert_eq!(stats(&cache)?.source_fills.entries, 1);
+        assert!(stats(&cache)?.reinsertion.is_none());
+        drop(reader);
+        Arc::into_inner(cache)
+            .ok_or_else(|| vortex_err!("Outstanding reader"))?
+            .close()
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn stats_separate_evictions_from_explicit_removals() -> VortexResult<()> {
     let dir = private_tempdir()?;

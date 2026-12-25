@@ -37,6 +37,7 @@ use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
 use foyer::Source;
 use foyer_storage::FileDeviceBuilder;
+use foyer_storage::StorageFilter;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future;
@@ -71,6 +72,10 @@ use crate::read_at::check_read_allocation;
 use crate::read_at::read_at_bounded;
 
 mod evictions;
+mod reinsertion;
+
+use reinsertion::RecentReuse;
+pub use reinsertion::ReinsertionStats;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -211,6 +216,8 @@ pub struct TieredReadStats {
     /// Sum of buffer lengths of completed Foyer write requests, including
     /// failed operations, alignment and background writes.
     pub device_write_request_bytes: usize,
+    /// Reclaim decisions if recent reuse was enabled at open.
+    pub reinsertion: Option<ReinsertionStats>,
 }
 
 #[derive(Debug, Default)]
@@ -225,7 +232,8 @@ struct Counters {
 /// this instance. Open it in the node's long-lived runtime and keep that runtime
 /// running through shutdown.
 pub struct TieredReadCache {
-    blocks: BlockCache,
+    blocks: Arc<BlockCache>,
+    reinsertion: Option<RecentReuse>,
     counters: Option<Arc<Counters>>,
     in_flight: SingleFlight<Vec<u8>, Bytes>,
     remote_bytes: Arc<Semaphore>,
@@ -249,7 +257,7 @@ impl TieredReadCache {
     /// Its path must use real directories owned by this process or root, with writable
     /// ancestors protected by the sticky bit. Missing directories are created as owner-only.
     pub async fn open(directory: &Path, options: TieredReadOptions) -> VortexResult<Self> {
-        Self::open_inner(directory, options, None).await
+        Self::open_inner(directory, options, None, None).await
     }
 
     /// Open as in [`Self::open`], enabling per-cache diagnostic counters.
@@ -257,7 +265,36 @@ impl TieredReadCache {
         directory: &Path,
         options: TieredReadOptions,
     ) -> VortexResult<Self> {
-        Self::open_inner(directory, options, Some(Arc::default())).await
+        Self::open_inner(directory, options, Some(Arc::default()), None).await
+    }
+
+    /// Open as in [`Self::open`], opting into selective disk reinsertion.
+    ///
+    /// Two verified hits separated by one to eight RAM capacities of verified
+    /// payload (including fills) earn one reinsertion opportunity, valid for
+    /// four RAM capacities. History is bounded, process-local and hash-based.
+    /// It affects retention only. Lookups still check the full key and data.
+    /// Page-rounded selections cost two bytes of fill credit per byte, with
+    /// credit capped at half the device capacity. Index writes are additional.
+    /// Set `collect_stats` to include filter decisions in [`Self::stats`].
+    pub async fn open_with_reinsertion(
+        directory: &Path,
+        options: TieredReadOptions,
+        collect_stats: bool,
+    ) -> VortexResult<Self> {
+        let reuse = RecentReuse::new(options, collect_stats);
+        Self::open_inner(
+            directory,
+            options,
+            collect_stats.then(Arc::default),
+            Some(reuse),
+        )
+        .await
+    }
+
+    /// Whether the disk reclaimer tracks recent reuse, independent of diagnostics.
+    pub fn reinsertion_enabled(&self) -> bool {
+        self.reinsertion.is_some()
     }
 
     /// Snapshot optional counters. Quiesce readers before comparing entry totals.
@@ -270,6 +307,7 @@ impl TieredReadCache {
         let device = self.blocks.statistics();
         stats.device_read_request_bytes = device.disk_read_bytes();
         stats.device_write_request_bytes = device.disk_write_bytes();
+        stats.reinsertion = self.reinsertion.as_ref().and_then(RecentReuse::stats);
         Some(stats)
     }
 
@@ -277,6 +315,7 @@ impl TieredReadCache {
         directory: &Path,
         options: TieredReadOptions,
         counters: Option<Arc<Counters>>,
+        reinsertion: Option<RecentReuse>,
     ) -> VortexResult<Self> {
         vortex_ensure!(
             cfg!(unix),
@@ -296,9 +335,14 @@ impl TieredReadCache {
         let directory = directory.to_owned();
         Compat::new(async move {
             // Recovery keeps its lock until initialization finishes, even if its caller cancels.
-            tokio::spawn(Self::open_storage(directory, options, counters))
-                .await
-                .map_err(|e| vortex_err!("Vortex cache startup task failed: {e}"))?
+            tokio::spawn(Self::open_storage(
+                directory,
+                options,
+                counters,
+                reinsertion,
+            ))
+            .await
+            .map_err(|e| vortex_err!("Vortex cache startup task failed: {e}"))?
         })
         .await
     }
@@ -307,6 +351,7 @@ impl TieredReadCache {
         directory: PathBuf,
         options: TieredReadOptions,
         counters: Option<Arc<Counters>>,
+        reinsertion: Option<RecentReuse>,
     ) -> VortexResult<Self> {
         let directory = prepare_cache_directory(directory).await?;
         let lock = open_private_cache_file(&directory.join("owner.lock"))?;
@@ -334,27 +379,35 @@ impl TieredReadCache {
                 "Foyer did not register its memory eviction counter"
             );
         }
+        let mut engine = BlockEngineConfig::new(device)
+            .with_block_size(DISK_REGION_BYTES)
+            .with_buffer_pool_size(2 * DISK_REGION_BYTES)
+            .with_indexer_shards(4)
+            .with_clean_block_threshold(1)
+            .with_flushers(1)
+            .with_reclaimers(1)
+            .with_recover_concurrency(1);
+        if let Some(reuse) = &reinsertion {
+            engine =
+                engine.with_reinsertion_filter(StorageFilter::new().with_condition(reuse.clone()));
+        }
         let blocks = memory
             .with_shards(1)
             .with_hash_builder(BuildHasherDefault::<DefaultHasher>::default())
             .with_weighter(|key: &Vec<u8>, data: &Bytes| key.len() + data.len())
             .storage()
             .with_io_engine_config(PsyncIoEngineConfig::new())
-            .with_engine_config(
-                BlockEngineConfig::new(device)
-                    .with_block_size(DISK_REGION_BYTES)
-                    .with_buffer_pool_size(2 * DISK_REGION_BYTES)
-                    .with_indexer_shards(4)
-                    .with_clean_block_threshold(1)
-                    .with_flushers(1)
-                    .with_reclaimers(1)
-                    .with_recover_concurrency(1),
-            )
+            .with_engine_config(engine)
             .build()
             .await
             .map_err(|e| vortex_err!("Cannot start Vortex tiered cache: {e}"))?;
+        let blocks = Arc::new(blocks);
+        if let Some(reuse) = &reinsertion {
+            reuse.attach(&blocks);
+        }
         Ok(Self {
             blocks,
+            reinsertion,
             counters,
             in_flight: SingleFlight::new(),
             remote_bytes: Arc::new(Semaphore::new(options.in_flight_bytes)),
@@ -368,20 +421,30 @@ impl TieredReadCache {
 
     /// Finish pending writes before closing this cache.
     /// Cancelling this wait leaves the directory locked until the flush completes.
-    pub async fn close(mut self) -> VortexResult<()> {
+    pub async fn close(self) -> VortexResult<()> {
+        self.close_with_stats().await.map(|_| ())
+    }
+
+    /// Close as in [`Self::close`] and sample enabled counters after the final flush.
+    pub async fn close_with_stats(mut self) -> VortexResult<Option<TieredReadStats>> {
         self.start_close()
             .ok_or_else(|| vortex_err!("Vortex cache is already closing"))?
             .await
-            .map_err(|e| vortex_err!("Vortex cache shutdown task failed: {e}"))?
+            .map_err(|e| vortex_err!("Vortex cache shutdown task failed: {e}"))??;
+        Ok(self.stats())
     }
 
     fn start_close(&mut self) -> Option<JoinHandle<VortexResult<()>>> {
         let lock = self.directory_lock.take()?;
-        let blocks = self.blocks.clone();
+        let blocks = Arc::clone(&self.blocks);
+        let reinsertion = self.reinsertion.clone();
         // Foyer's implicit close spawns a background flush. Own that shutdown and the lock in
         // the same task so only a completed flush can hand ownership to the next cache.
         Some(self.runtime.spawn(async move {
             let _lock = lock;
+            if let Some(reuse) = reinsertion {
+                reuse.stop().await;
+            }
             let result = blocks
                 .close()
                 .await
@@ -691,6 +754,9 @@ impl TieredReadAt {
         if let Some(entry) = self.cache.blocks.memory().get(&key)
             && self.valid_block(block, entry.value())
         {
+            if let Some(reuse) = &self.cache.reinsertion {
+                reuse.hit(entry.hash(), entry.key(), entry.value().len());
+            }
             if let Some(counters) = &self.cache.counters {
                 counters.stats.lock().memory_hits.record(entry.value());
             }
@@ -719,6 +785,9 @@ impl TieredReadAt {
         match self.cache.blocks.get(&request.key).await {
             Ok(Some(entry)) => {
                 if self.valid_block(request.block, entry.value()) {
+                    if let Some(reuse) = &self.cache.reinsertion {
+                        reuse.hit(entry.hash(), entry.key(), entry.value().len());
+                    }
                     if let Some(counters) = &self.cache.counters {
                         // get() only probes Foyer. A concurrent fill may have
                         // populated RAM since our initial memory-only lookup.
@@ -859,7 +928,11 @@ impl TieredReadAt {
         match self.fetch_blocks(&requests, slots).await {
             Ok(blocks) => {
                 for (request, bytes) in requests.into_iter().zip(blocks) {
-                    self.cache.blocks.insert(request.key, bytes.clone());
+                    if let Some(reuse) = &self.cache.reinsertion {
+                        reuse.fill(&self.cache.blocks, request.key, bytes.clone());
+                    } else {
+                        self.cache.blocks.insert(request.key, bytes.clone());
+                    }
                     if let Some(counters) = &self.cache.counters {
                         counters.stats.lock().source_fills.record(&bytes);
                     }
