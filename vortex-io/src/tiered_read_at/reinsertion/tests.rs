@@ -130,17 +130,24 @@ async fn shutdown_stops_selection_and_drains_pending_copies() -> VortexResult<()
         },
         false,
     );
+    let filter = reuse.filter();
+    let weak = Arc::downgrade(&reuse.0);
     let pending = reuse
         .0
         .pending
         .acquire()
         .await
         .map_err(|e| vortex_err!("Copy slots closed: {e}"))?;
-    let mut stop = pin!(reuse.stop());
-    assert!(futures::poll!(&mut stop).is_pending());
-    assert!(reuse.0.state.lock().closing);
-    assert!(reuse.stats().is_none());
-    drop(pending);
-    stop.await;
+    {
+        let mut stop = pin!(reuse.stop());
+        assert!(futures::poll!(&mut stop).is_pending());
+        assert!(reuse.0.state.lock().closing);
+        assert!(reuse.stats().is_none());
+        drop(pending);
+        stop.await;
+    }
+    drop(reuse);
+    assert!(weak.upgrade().is_none());
+    drop(filter);
     Ok(())
 }

@@ -613,7 +613,7 @@ async fn reclamation_preserves_only_the_reused_entry_across_restart() -> VortexR
                 .ok_or_else(|| vortex_err!("Missing decisions"))?;
             assert!(reuse.examined > 1);
             assert_eq!(reuse.selected, 1);
-            assert_eq!(reuse.submitted, 1);
+            assert_eq!(reuse.enqueue_attempts, 1);
             assert_eq!(reuse.selected_aligned_bytes, (ENTRY + BLOCK) as u64);
             assert!(snapshot.device_write_request_bytes > 52 * ENTRY);
         } else {

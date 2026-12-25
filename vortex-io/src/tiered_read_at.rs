@@ -37,7 +37,6 @@ use foyer::HybridCachePolicy;
 use foyer::PsyncIoEngineConfig;
 use foyer::Source;
 use foyer_storage::FileDeviceBuilder;
-use foyer_storage::StorageFilter;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future;
@@ -388,8 +387,7 @@ impl TieredReadCache {
             .with_reclaimers(1)
             .with_recover_concurrency(1);
         if let Some(reuse) = &reinsertion {
-            engine =
-                engine.with_reinsertion_filter(StorageFilter::new().with_condition(reuse.clone()));
+            engine = engine.with_reinsertion_filter(reuse.filter());
         }
         let blocks = memory
             .with_shards(1)

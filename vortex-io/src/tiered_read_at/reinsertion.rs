@@ -15,6 +15,7 @@ use foyer::Cache;
 use foyer::CacheBuilder;
 use foyer::HybridCacheProperties;
 use foyer_storage::Statistics;
+use foyer_storage::StorageFilter;
 use foyer_storage::StorageFilterCondition;
 use foyer_storage::StorageFilterResult;
 use futures::FutureExt;
@@ -47,8 +48,8 @@ pub struct ReinsertionStats {
     pub over_budget: u64,
     /// Entries selected for a copy attempt.
     pub selected: u64,
-    /// Copies passed to Foyer's write queue after loading the matching key.
-    pub submitted: u64,
+    /// Calls to Foyer's enqueue API. Includes drops under queue pressure.
+    pub enqueue_attempts: u64,
     /// Page-rounded serialized bytes of those entries, excluding index pages.
     pub selected_aligned_bytes: u64,
 }
@@ -239,6 +240,11 @@ impl RecentReuse {
         self.0.state.lock().blocks = Arc::downgrade(blocks);
     }
 
+    pub(super) fn filter(&self) -> StorageFilter {
+        // Foyer's background workers can outlive the cache on a shared runtime.
+        StorageFilter::new().with_condition(ReclaimFilter(Arc::downgrade(&self.0)))
+    }
+
     pub(super) fn hit(&self, hash: u64, key: &[u8], bytes: usize) {
         if let Ok(key) = key.try_into() {
             self.0.state.lock().hit(hash, key, bytes);
@@ -297,7 +303,7 @@ impl RecentReuse {
             }
             blocks.storage().enqueue(entry.piece(), false);
             if let Some(stats) = &mut state.stats {
-                stats.submitted = stats.submitted.saturating_add(1);
+                stats.enqueue_attempts = stats.enqueue_attempts.saturating_add(1);
             }
         });
         // Start the indexed lookup synchronously, before Foyer retires the
@@ -310,12 +316,17 @@ impl RecentReuse {
     }
 }
 
-impl StorageFilterCondition for RecentReuse {
+#[derive(Debug)]
+struct ReclaimFilter(Weak<Rewriter>);
+
+impl StorageFilterCondition for ReclaimFilter {
     fn filter(&self, _: &Arc<Statistics>, hash: u64, estimated_size: usize) -> StorageFilterResult {
         // Foyer 0.22's raw reinsertion preserves the old sequence. Recovery
         // stops scanning a region at a decreasing sequence, losing its tail.
         // Retire the old address and use a normal, freshly sequenced write.
-        self.rewrite(hash, estimated_size);
+        if let Some(writer) = self.0.upgrade() {
+            RecentReuse(writer).rewrite(hash, estimated_size);
+        }
         StorageFilterResult::Reject
     }
 }
