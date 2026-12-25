@@ -301,13 +301,22 @@ impl TieredReadCache {
     /// background. Device request sizes cannot establish successful transfer,
     /// durability or physical media access.
     pub fn stats(&self) -> Option<TieredReadStats> {
+        self.entry_stats()
+            .map(|stats| self.with_storage_stats(stats))
+    }
+
+    fn entry_stats(&self) -> Option<TieredReadStats> {
         let mut stats = *self.counters.as_ref()?.stats.lock();
         stats.memory_used_bytes = self.blocks.memory().usage();
+        Some(stats)
+    }
+
+    fn with_storage_stats(&self, mut stats: TieredReadStats) -> TieredReadStats {
         let device = self.blocks.statistics();
         stats.device_read_request_bytes = device.disk_read_bytes();
         stats.device_write_request_bytes = device.disk_write_bytes();
         stats.reinsertion = self.reinsertion.as_ref().and_then(RecentReuse::stats);
-        Some(stats)
+        stats
     }
 
     async fn open_inner(
@@ -423,13 +432,16 @@ impl TieredReadCache {
         self.close_with_stats().await.map(|_| ())
     }
 
-    /// Close as in [`Self::close`] and sample enabled counters after the final flush.
+    /// Close as in [`Self::close`]. Sample RAM before shutdown and device
+    /// requests and reinsertion decisions after the final flush.
     pub async fn close_with_stats(mut self) -> VortexResult<Option<TieredReadStats>> {
+        // Foyer counts draining all resident entries on close as evictions.
+        let entries = self.entry_stats();
         self.start_close()
             .ok_or_else(|| vortex_err!("Vortex cache is already closing"))?
             .await
             .map_err(|e| vortex_err!("Vortex cache shutdown task failed: {e}"))??;
-        Ok(self.stats())
+        Ok(entries.map(|stats| self.with_storage_stats(stats)))
     }
 
     fn start_close(&mut self) -> Option<JoinHandle<VortexResult<()>>> {

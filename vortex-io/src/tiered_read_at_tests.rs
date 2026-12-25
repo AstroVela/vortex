@@ -559,10 +559,14 @@ async fn stats_follow_verified_entries_across_a_restart() -> VortexResult<()> {
             assert_eq!(after.source_fills, payload);
         }
         drop(reader);
-        Arc::into_inner(cache)
+        let closed = Arc::into_inner(cache)
             .ok_or_else(|| vortex_err!("Outstanding reader"))?
-            .close()
-            .await?;
+            .close_with_stats()
+            .await?
+            .ok_or_else(|| vortex_err!("Missing closing statistics"))?;
+        assert_eq!(closed.memory_evictions, after.memory_evictions);
+        assert_eq!(closed.memory_used_bytes, after.memory_used_bytes);
+        assert!(closed.device_write_request_bytes >= after.device_write_request_bytes);
     }
     Ok(())
 }
