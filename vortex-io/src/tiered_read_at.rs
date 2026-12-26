@@ -322,10 +322,13 @@ impl TieredReadCache {
     }
 
     fn with_storage_stats(&self, mut stats: TieredReadStats) -> TieredReadStats {
+        // Foyer records each device read before the copy metric callback.
+        // Sample the device last so even an in-flight snapshot covers every
+        // reported copy read as well as the verified foreground hits.
+        stats.reinsertion = self.reinsertion.as_ref().and_then(RecentReuse::stats);
         let device = self.blocks.statistics();
         stats.device_read_request_bytes = device.disk_read_bytes();
         stats.device_write_request_bytes = device.disk_write_bytes();
-        stats.reinsertion = self.reinsertion.as_ref().and_then(RecentReuse::stats);
         stats
     }
 

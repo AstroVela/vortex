@@ -78,6 +78,10 @@ pub struct ReinsertionStats {
     pub over_budget: u64,
     /// Subset declined solely to preserve credit for hits after deferral.
     pub reserved_skips: u64,
+    /// RAM eviction writes that needed reserved credit.
+    pub reserved_enqueues: u64,
+    /// Full aligned sizes of those writes, including any unreserved share.
+    pub reserved_aligned_bytes: u64,
     /// Entries selected for a copy attempt.
     pub selected: u64,
     /// Calls to Foyer's enqueue API. Includes drops under queue pressure.
@@ -357,14 +361,15 @@ impl State {
         let aligned = size.checked_next_multiple_of(PAGE)? as u64;
         // Leave at most a region (and at most a quarter of the maximum
         // copy allowance) for entries used again after their region left.
-        let reserve = if self.policy == ReinsertionPolicy::Deferred && !refreshed {
+        let reserve = if self.policy == ReinsertionPolicy::Deferred {
             (DISK_REGION_BYTES as u64).min(self.limit / 8)
         } else {
             0
         };
         let available = self.credit / 2;
+        let needs_reserve = aligned > available.saturating_sub(reserve);
         // No credit for rewrites. Even a fully hot device must make progress.
-        if aligned == 0 || aligned > available.saturating_sub(reserve) {
+        if aligned == 0 || aligned > available || (needs_reserve && !refreshed) {
             if let Some(stats) = &mut self.stats {
                 stats.over_budget = stats.over_budget.saturating_add(1);
                 if aligned != 0 && aligned <= available {
@@ -377,6 +382,10 @@ impl State {
         if let Some(stats) = &mut self.stats {
             stats.selected = stats.selected.saturating_add(1);
             stats.selected_aligned_bytes = stats.selected_aligned_bytes.saturating_add(aligned);
+            if needs_reserve {
+                stats.reserved_enqueues = stats.reserved_enqueues.saturating_add(1);
+                stats.reserved_aligned_bytes = stats.reserved_aligned_bytes.saturating_add(aligned);
+            }
         }
         Some(aligned)
     }

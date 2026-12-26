@@ -617,6 +617,18 @@ async fn reclamation_preserves_only_the_reused_entry_across_restart() -> VortexR
             if i == 32 || i == 39 {
                 reader.read_at(0, 1, Alignment::none()).await?;
             }
+            if diagnostic {
+                let snapshot = stats(&cache)?;
+                let reuse = snapshot
+                    .reinsertion
+                    .ok_or_else(|| vortex_err!("Missing decisions"))?;
+                assert!(
+                    snapshot.disk_hit_aligned_bytes + reuse.copy_read_request_bytes
+                        <= snapshot.device_read_request_bytes as u64
+                );
+                assert_eq!(reuse.reserved_enqueues, 0);
+                assert_eq!(reuse.reserved_aligned_bytes, 0);
+            }
         }
         drop(reader);
         let closed = Arc::into_inner(cache)

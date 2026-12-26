@@ -78,6 +78,8 @@ fn only_hits_after_deferral_can_spend_reserved_credit() {
     let stats = h.stats.unwrap_or_default();
     assert_eq!(stats.selected, 2);
     assert_eq!(stats.reserved_skips, 2);
+    assert_eq!(stats.reserved_enqueues, 1);
+    assert_eq!(stats.reserved_aligned_bytes, PAGE as u64);
     assert_eq!(stats.over_budget, 3);
 }
 
@@ -140,9 +142,12 @@ fn a_racing_disk_promotion_does_not_qualify_for_reserved_credit() {
             h.evict(4, &key, Event::Evict, PAGE, || false),
             memory_hit.then_some(PAGE as u64)
         );
+        let stats = h.stats.unwrap_or_default();
+        assert_eq!(stats.reserved_skips, u64::from(!memory_hit));
+        assert_eq!(stats.reserved_enqueues, u64::from(memory_hit));
         assert_eq!(
-            h.stats.unwrap_or_default().reserved_skips,
-            u64::from(!memory_hit)
+            stats.reserved_aligned_bytes,
+            u64::from(memory_hit) * PAGE as u64
         );
     }
 }
