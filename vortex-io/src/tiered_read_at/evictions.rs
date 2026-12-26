@@ -3,10 +3,11 @@
 
 //! Foyer notifies disk-hit waiters before dispatching eviction events. Observe
 //! its synchronous shard counter so evictions cannot spill into the next read's
-//! sample. All other instruments keep the default no-op backend.
+//! sample. Foyer also reports completed read sizes in the polling task.
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use mixtrics::metrics::BoxedCounter;
@@ -19,6 +20,30 @@ use mixtrics::metrics::RegistryOps;
 use mixtrics::registry::noop::NoopMetricsRegistry;
 
 use super::Counters;
+
+tokio::task_local! {
+    /// Set only while polling a diagnostic rewriter's storage load.
+    pub(super) static COPY_READS: Arc<AtomicU64>;
+}
+
+#[derive(Debug)]
+struct ReadBytes;
+
+impl CounterOps for ReadBytes {
+    fn increase(&self, val: u64) {
+        let _ = COPY_READS.try_with(|bytes| bytes.fetch_add(val, Ordering::Relaxed));
+    }
+}
+
+impl CounterVecOps for ReadBytes {
+    fn counter(&self, labels: &[Cow<'static, str>]) -> BoxedCounter {
+        if matches!(labels, [_, op] if op == "read") {
+            Box::new(Self)
+        } else {
+            Box::new(NoopMetricsRegistry)
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Registry(pub(super) Arc<Counters>);
@@ -50,6 +75,8 @@ impl RegistryOps for Registry {
     ) -> BoxedCounterVec {
         if name == "foyer_memory_op_total" && labels == ["name", "op"] {
             Box::new(self.clone())
+        } else if name == "foyer_storage_disk_io_bytes_total" && labels == ["name", "op"] {
+            Box::new(ReadBytes)
         } else {
             Box::new(NoopMetricsRegistry)
         }

@@ -74,6 +74,7 @@ mod evictions;
 mod reinsertion;
 
 use reinsertion::RecentReuse;
+pub use reinsertion::ReinsertionPolicy;
 pub use reinsertion::ReinsertionStats;
 
 const DISK_REGION_BYTES: usize = 4 * 1024 * 1024;
@@ -279,9 +280,10 @@ impl TieredReadCache {
     pub async fn open_with_reinsertion(
         directory: &Path,
         options: TieredReadOptions,
+        policy: ReinsertionPolicy,
         collect_stats: bool,
     ) -> VortexResult<Self> {
-        let reuse = RecentReuse::new(options, collect_stats);
+        let reuse = RecentReuse::new(options, policy, collect_stats);
         Self::open_inner(
             directory,
             options,
@@ -291,9 +293,9 @@ impl TieredReadCache {
         .await
     }
 
-    /// Whether the disk reclaimer tracks recent reuse, independent of diagnostics.
-    pub fn reinsertion_enabled(&self) -> bool {
-        self.reinsertion.is_some()
+    /// The disk reinsertion policy, independent of diagnostics.
+    pub fn reinsertion_policy(&self) -> Option<ReinsertionPolicy> {
+        self.reinsertion.as_ref().map(RecentReuse::policy)
     }
 
     /// Snapshot optional counters. Quiesce readers before comparing entry totals.
@@ -374,6 +376,11 @@ impl TieredReadCache {
             .build()
             .map_err(|e| vortex_err!("Cannot open Vortex cache device: {e}"))?;
         let mut builder = HybridCache::builder();
+        if let Some(reuse) = &reinsertion
+            && reuse.policy() == ReinsertionPolicy::Deferred
+        {
+            builder = builder.with_event_listener(reuse.listener());
+        }
         if let Some(counters) = &counters {
             builder =
                 builder.with_metrics_registry(Box::new(evictions::Registry(Arc::clone(counters))));
@@ -792,10 +799,21 @@ impl TieredReadAt {
     }
 
     async fn probe_block(&self, request: BlockRequest) -> Option<BlockRequest> {
+        // A probe in progress when a rewrite is submitted may return the old address.
+        let generation = self
+            .cache
+            .reinsertion
+            .as_ref()
+            .and_then(RecentReuse::generation);
         match self.cache.blocks.get(&request.key).await {
             Ok(Some(entry)) => {
                 if self.valid_block(request.block, entry.value()) {
                     if let Some(reuse) = &self.cache.reinsertion {
+                        if entry.source() == Source::Disk
+                            && let Some(generation) = generation
+                        {
+                            reuse.disk_hit(entry.key(), generation);
+                        }
                         reuse.hit(entry.hash(), entry.key(), entry.value().len());
                     }
                     if let Some(counters) = &self.cache.counters {

@@ -9,10 +9,15 @@ use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use foyer::Cache;
 use foyer::CacheBuilder;
+use foyer::Code;
+use foyer::Event;
+use foyer::EventListener;
 use foyer::HybridCacheProperties;
 use foyer_storage::Statistics;
 use foyer_storage::StorageFilter;
@@ -22,17 +27,30 @@ use futures::FutureExt;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use vortex_error::VortexExpect;
+use vortex_utils::aliases::hash_map::HashMap;
 
 use super::BLOCK_KEY_BYTES;
 use super::BlockCache;
 use super::DISK_REGION_BYTES;
 use super::TieredReadOptions;
+use super::evictions::COPY_READS;
 
 // Foyer 0.22 block storage aligns each serialized entry to a 4 KiB page.
 const PAGE: usize = 4096;
+// foyer-storage 0.22.3 EntryHeader, with uncompressed key/value encodings.
+const HEADER: usize = 36;
 const WAYS: usize = 8;
 const MAX_SETS: usize = 8192;
 type Key = [u8; BLOCK_KEY_BYTES];
+
+/// What to do if a recently reused entry is still in RAM at disk reclaim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReinsertionPolicy {
+    /// Immediately read and rewrite eligible entries from disk.
+    Recent,
+    /// Defer resident entries until eviction and reuse the departing bytes.
+    Deferred,
+}
 
 /// Cumulative decisions of the optional disk reinsertion filter.
 ///
@@ -50,8 +68,33 @@ pub struct ReinsertionStats {
     pub selected: u64,
     /// Calls to Foyer's enqueue API. Includes drops under queue pressure.
     pub enqueue_attempts: u64,
-    /// Page-rounded serialized bytes of those entries, excluding index pages.
+    /// Page-rounded serialized bytes selected, excluding index pages.
     pub selected_aligned_bytes: u64,
+    /// Decisions postponed because the entry was resident in RAM.
+    pub deferred: u64,
+    /// Enqueue attempts made directly from RAM eviction callbacks.
+    pub eviction_enqueues: u64,
+    /// Page-rounded entry bytes submitted to Foyer, excluding index pages.
+    pub enqueued_aligned_bytes: u64,
+    /// Completed device read request sizes during copy loads, including errors.
+    pub copy_read_request_bytes: u64,
+    /// Distinct submissions followed by a verified foreground disk hit in
+    /// this open cache. Count at most once until the next rewrite or refill.
+    /// To infer a publication rate, independently reconcile Foyer's writes.
+    pub disk_rehits: u64,
+    /// Page-rounded entry bytes of those distinct submissions.
+    pub rehit_aligned_bytes: u64,
+    /// Ambiguous overlapping reads or tracking overflows. Excluded from hits.
+    pub tracking_gaps: u64,
+}
+
+// Timestamps are below the high bit. A deferred slot uses it to store the
+// original serialized length instead. No extra entries or payloads are pinned.
+const DEFERRED: u64 = 1 << 63;
+
+struct Ticket {
+    generation: u64,
+    aligned: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -81,15 +124,58 @@ struct State {
     limit: u64,
     closing: bool,
     stats: Option<ReinsertionStats>,
+    // Diagnostic only. Missed tickets may survive retirement until a refill,
+    // so bound the map even for an unbounded stream of one-time keys.
+    unhit: HashMap<Key, Ticket>,
 }
 
 impl State {
+    fn submitted(&mut self, key: Key, aligned: u64, eviction: bool) {
+        let Some(stats) = &mut self.stats else {
+            return;
+        };
+        stats.enqueue_attempts = stats.enqueue_attempts.saturating_add(1);
+        stats.enqueued_aligned_bytes = stats.enqueued_aligned_bytes.saturating_add(aligned);
+        if eviction {
+            stats.eviction_enqueues = stats.eviction_enqueues.saturating_add(1);
+        }
+        if self.unhit.len() >= MAX_SETS * WAYS && !self.unhit.contains_key(&key) {
+            stats.tracking_gaps = stats.tracking_gaps.saturating_add(1);
+            return;
+        }
+        self.unhit.insert(
+            key,
+            Ticket {
+                generation: stats.enqueue_attempts,
+                aligned,
+            },
+        );
+    }
+
+    fn disk_hit(&mut self, key: &Key, generation: u64) {
+        let Some(stats) = &mut self.stats else { return };
+        let Some(ticket) = self.unhit.get(key) else {
+            return;
+        };
+        if ticket.generation > generation {
+            stats.tracking_gaps = stats.tracking_gaps.saturating_add(1);
+            return;
+        }
+        stats.disk_rehits = stats.disk_rehits.saturating_add(1);
+        stats.rehit_aligned_bytes = stats.rehit_aligned_bytes.saturating_add(ticket.aligned);
+        self.unhit.remove(key);
+    }
+
     fn advance(&mut self, bytes: usize) -> u64 {
         let bytes = bytes as u64;
-        self.now = self.now.checked_add(bytes).unwrap_or_else(|| {
-            self.sets.fill([Slot::EMPTY; WAYS]);
-            bytes
-        });
+        self.now = self
+            .now
+            .checked_add(bytes)
+            .filter(|&n| n < DEFERRED)
+            .unwrap_or_else(|| {
+                self.sets.fill([Slot::EMPTY; WAYS]);
+                bytes
+            });
         self.now
     }
 
@@ -117,7 +203,7 @@ impl State {
                     return;
                 }
                 let distance = now - slot.hit;
-                if (ram..=ram.saturating_mul(8)).contains(&distance) {
+                if slot.reuse < DEFERRED && (ram..=ram.saturating_mul(8)).contains(&distance) {
                     slot.reuse = now;
                 }
                 slot.hit = now;
@@ -147,13 +233,21 @@ impl State {
         }
     }
 
-    fn select(&mut self, hash: u64, size: usize) -> Option<(Key, u64)> {
-        if self.closing {
-            return None;
-        }
+    fn select(
+        &mut self,
+        hash: u64,
+        size: usize,
+        resident: impl FnOnce(&Key) -> bool,
+    ) -> Option<(Key, u64)> {
+        // Include the final retirement during close for publication accounting.
         if let Some(stats) = &mut self.stats {
             stats.examined = stats.examined.saturating_add(1);
         }
+        if self.closing {
+            return None;
+        }
+        let now = self.now;
+        let window = self.ram.saturating_mul(4);
         let slot = self
             .set(hash)
             .iter_mut()
@@ -161,10 +255,44 @@ impl State {
         // One return can sponsor at most one copy. The next reclaim needs fresh evidence.
         let key = slot.key;
         let hit = slot.hit;
-        let reuse = std::mem::take(&mut slot.reuse);
-        if reuse == 0 || self.now - reuse > self.ram.saturating_mul(4) {
+        if slot.reuse >= DEFERRED {
             return None;
         }
+        let reuse = std::mem::take(&mut slot.reuse);
+        if reuse == 0 || now - reuse > window {
+            return None;
+        }
+        if resident(&key) {
+            slot.reuse = DEFERRED | size as u64;
+            if let Some(stats) = &mut self.stats {
+                stats.deferred = stats.deferred.saturating_add(1);
+            }
+            return None;
+        }
+        self.charge(size)?;
+        Some((key, hit))
+    }
+
+    fn evict(&mut self, hash: u64, key: &Key, reason: Event, actual: usize) -> Option<u64> {
+        if self.closing {
+            return None;
+        }
+        let now = self.now;
+        let window = self.ram.saturating_mul(4);
+        let slot = self
+            .set(hash)
+            .iter_mut()
+            .find(|slot| slot.hash == hash && slot.key == *key && slot.reuse >= DEFERRED)?;
+        let size = usize::try_from(std::mem::take(&mut slot.reuse) - DEFERRED).ok()?;
+        // A hit while resident refreshes the window. Removal, replacement
+        // and shutdown revoke the decision without consuming write credit.
+        if reason != Event::Evict || size != actual || now - slot.hit > window {
+            return None;
+        }
+        self.charge(size)
+    }
+
+    fn charge(&mut self, size: usize) -> Option<u64> {
         let aligned = size.checked_next_multiple_of(PAGE)? as u64;
         // No credit for rewrites. Even a fully hot device must make progress.
         if aligned == 0 || aligned > self.credit / 2 {
@@ -178,7 +306,7 @@ impl State {
             stats.selected = stats.selected.saturating_add(1);
             stats.selected_aligned_bytes = stats.selected_aligned_bytes.saturating_add(aligned);
         }
-        Some((key, hit))
+        Some(aligned)
     }
 
     fn still_current(&mut self, hash: u64, hit: u64) -> bool {
@@ -190,6 +318,8 @@ impl State {
 
 // The filter is owned by Foyer, so its reference back to the cache must be weak.
 struct Rewriter {
+    policy: ReinsertionPolicy,
+    copy_reads: Option<Arc<AtomicU64>>,
     state: Mutex<State>,
     pending: Arc<Semaphore>,
     pieces: Cache<Vec<u8>, Bytes, BuildHasherDefault<DefaultHasher>, HybridCacheProperties>,
@@ -205,7 +335,11 @@ impl fmt::Debug for RecentReuse {
 }
 
 impl RecentReuse {
-    pub(super) fn new(options: TieredReadOptions, collect_stats: bool) -> Self {
+    pub(super) fn new(
+        options: TieredReadOptions,
+        policy: ReinsertionPolicy,
+        collect_stats: bool,
+    ) -> Self {
         let count = (options.disk_bytes / (PAGE * WAYS)).clamp(1, MAX_SETS);
         let sets = vec![[Slot::EMPTY; WAYS]; count].into_boxed_slice();
         let stats = collect_stats.then(|| ReinsertionStats {
@@ -221,6 +355,7 @@ impl RecentReuse {
             limit: (options.disk_bytes / 2) as u64,
             closing: false,
             stats,
+            unhit: HashMap::default(),
         };
         // storage_writer removes the resident key from RAM. Make a fresh
         // queue piece without replacing it or admitting any extra RAM entries.
@@ -230,10 +365,31 @@ impl RecentReuse {
             .with_filter(|_: &Vec<u8>, _: &Bytes| false)
             .build();
         Self(Arc::new(Rewriter {
+            policy,
+            copy_reads: collect_stats.then(Arc::default),
             state: Mutex::new(state),
             pending: Arc::new(Semaphore::new(DISK_REGION_BYTES)),
             pieces,
         }))
+    }
+
+    pub(super) fn policy(&self) -> ReinsertionPolicy {
+        self.0.policy
+    }
+
+    pub(super) fn listener(&self) -> Arc<impl EventListener<Key = Vec<u8>, Value = Bytes>> {
+        Arc::new(OnLeave(Arc::downgrade(&self.0)))
+    }
+
+    pub(super) fn generation(&self) -> Option<u64> {
+        self.0.copy_reads.as_ref()?;
+        self.0.state.lock().stats.map(|s| s.enqueue_attempts)
+    }
+
+    pub(super) fn disk_hit(&self, key: &[u8], generation: u64) {
+        if let Ok(key) = key.try_into() {
+            self.0.state.lock().disk_hit(key, generation);
+        }
     }
 
     pub(super) fn attach(&self, blocks: &Arc<BlockCache>) {
@@ -252,9 +408,14 @@ impl RecentReuse {
     }
 
     pub(super) fn fill(&self, blocks: &BlockCache, key: Vec<u8>, value: Bytes) {
-        // Serialize sequence allocation and submission with the copy path.
+        // RAM insertion may invoke OnLeave synchronously. Keep it outside
+        // the lock, then serialize WriteOnInsertion with both copy paths.
+        let entry = blocks.memory().insert(key, value);
         let mut state = self.0.state.lock();
-        let entry = blocks.insert(key, value);
+        blocks.storage().enqueue(entry.piece(), false);
+        if state.stats.is_some() {
+            state.unhit.remove(entry.key().as_slice());
+        }
         state.fill(entry.hash(), entry.value().len());
     }
 
@@ -267,13 +428,17 @@ impl RecentReuse {
     }
 
     pub(super) fn stats(&self) -> Option<ReinsertionStats> {
-        self.0.state.lock().stats
+        let mut stats = self.0.state.lock().stats?;
+        stats.copy_read_request_bytes = self.0.copy_reads.as_ref()?.load(Ordering::Relaxed);
+        Some(stats)
     }
 
     fn rewrite(&self, hash: u64, size: usize) -> Option<()> {
         let mut state = self.0.state.lock();
-        let (key, hit) = state.select(hash, size)?;
         let blocks = state.blocks.upgrade()?;
+        let (key, hit) = state.select(hash, size, |key| {
+            self.policy() == ReinsertionPolicy::Deferred && blocks.memory().contains(key.as_slice())
+        })?;
         let aligned = u32::try_from(size.checked_next_multiple_of(PAGE)?).ok()?;
         let permit = Arc::clone(&self.0.pending)
             .try_acquire_many_owned(aligned)
@@ -283,16 +448,23 @@ impl RecentReuse {
         let writer = Arc::clone(&self.0);
         let mut copy = Box::pin(async move {
             let _permit = permit;
-            let Ok(loaded) = blocks.storage().load(key.as_slice()).await else {
+            let load = blocks.storage().load(key.as_slice());
+            let result = match &writer.copy_reads {
+                Some(bytes) => COPY_READS.scope(Arc::clone(bytes), load).await,
+                None => load.await,
+            };
+            let Ok(loaded) = result else {
                 return;
             };
             // A pending write already owns a newer copy. Only recopy a
             // checksum-checked disk value with the complete matching key.
-            let Some((key, value)) = loaded.kv() else {
+            let Some((loaded_key, value)) = loaded.kv() else {
                 return;
             };
-            let entry = writer.pieces.insert(key, value);
-            if entry.hash() != hash || entry.value().len() > size {
+            let entry = writer.pieces.insert(loaded_key, value);
+            if entry.hash() != hash
+                || HEADER + entry.key().estimated_size() + entry.value().estimated_size() != size
+            {
                 return;
             }
             let mut state = writer.state.lock();
@@ -302,9 +474,7 @@ impl RecentReuse {
                 return;
             }
             blocks.storage().enqueue(entry.piece(), false);
-            if let Some(stats) = &mut state.stats {
-                stats.enqueue_attempts = stats.enqueue_attempts.saturating_add(1);
-            }
+            state.submitted(key, u64::from(aligned), false);
         });
         // Start the indexed lookup synchronously, before Foyer retires the
         // region. Never block the reclaimer on a device read. A concurrent
@@ -313,6 +483,38 @@ impl RecentReuse {
             tokio::spawn(copy);
         }
         Some(())
+    }
+}
+
+struct OnLeave(Weak<Rewriter>);
+
+impl EventListener for OnLeave {
+    type Key = Vec<u8>;
+    type Value = Bytes;
+
+    fn on_leave(&self, reason: Event, key: &Vec<u8>, value: &Bytes) {
+        let Some(writer) = self.0.upgrade() else {
+            return;
+        };
+        let size = HEADER + key.estimated_size() + value.estimated_size();
+        let Ok(key) = Key::try_from(key.as_slice()) else {
+            return;
+        };
+        let mut state = writer.state.lock();
+        let Some(blocks) = state.blocks.upgrade() else {
+            return;
+        };
+        let hash = blocks.memory().hash(key.as_slice());
+        let Some(aligned) = state.evict(hash, &key, reason, size) else {
+            return;
+        };
+        // A newer promotion or refill can overtake an eviction callback.
+        if blocks.memory().contains(key.as_slice()) {
+            return;
+        }
+        let entry = writer.pieces.insert(key.to_vec(), value.clone());
+        blocks.storage().enqueue(entry.piece(), false);
+        state.submitted(key, aligned, true);
     }
 }
 
