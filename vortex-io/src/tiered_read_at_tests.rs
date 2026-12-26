@@ -550,12 +550,19 @@ async fn stats_follow_verified_entries_across_a_restart() -> VortexResult<()> {
         assert_eq!(after.memory_hits, payload);
         assert_eq!(after.memory_used_bytes, size + 17 + 2 * BLOCK_KEY_BYTES);
         assert_eq!(after.memory_evictions, 0);
+        assert_eq!(before.disk_hit_aligned_bytes, 0);
         if restart {
             assert_eq!(after.disk_hits, payload);
+            // One full two-page entry with a header, then the short tail.
+            assert_eq!(after.disk_hit_aligned_bytes, (4 * BLOCK) as u64);
             assert_eq!(after.source_fills, EntryCount::default());
-            assert!(after.device_read_request_bytes > before.device_read_request_bytes);
+            assert_eq!(
+                after.device_read_request_bytes - before.device_read_request_bytes,
+                4 * BLOCK
+            );
         } else {
             assert_eq!(after.disk_hits, EntryCount::default());
+            assert_eq!(after.disk_hit_aligned_bytes, 0);
             assert_eq!(after.source_fills, payload);
         }
         drop(reader);
@@ -566,6 +573,7 @@ async fn stats_follow_verified_entries_across_a_restart() -> VortexResult<()> {
             .ok_or_else(|| vortex_err!("Missing closing statistics"))?;
         assert_eq!(closed.memory_evictions, after.memory_evictions);
         assert_eq!(closed.memory_used_bytes, after.memory_used_bytes);
+        assert_eq!(closed.disk_hit_aligned_bytes, after.disk_hit_aligned_bytes);
         assert!(closed.device_write_request_bytes >= after.device_write_request_bytes);
     }
     Ok(())
@@ -627,6 +635,14 @@ async fn reclamation_preserves_only_the_reused_entry_across_restart() -> VortexR
             assert_eq!(reuse.enqueue_attempts, 1);
             assert_eq!(reuse.selected_aligned_bytes, (ENTRY + BLOCK) as u64);
             assert_eq!(reuse.copy_read_request_bytes, (ENTRY + BLOCK) as u64);
+            assert_eq!(
+                snapshot.disk_hit_aligned_bytes,
+                snapshot.disk_hits.entries * (ENTRY + BLOCK) as u64
+            );
+            assert!(
+                snapshot.disk_hit_aligned_bytes + reuse.copy_read_request_bytes
+                    <= snapshot.device_read_request_bytes as u64
+            );
             assert_eq!(reuse.enqueued_aligned_bytes, reuse.selected_aligned_bytes);
             assert_eq!(reuse.disk_rehits, 0);
             assert_eq!(reuse.tracking_gaps, 0);
@@ -719,6 +735,10 @@ async fn deferred_reclaim_writes_only_on_eviction_without_rereading_the_device()
             );
             assert_eq!(stats(&cache)?.source_fills, before.source_fills);
             assert_eq!(decisions()?.disk_rehits, 1);
+            assert_eq!(
+                stats(&cache)?.disk_hit_aligned_bytes - before.disk_hit_aligned_bytes,
+                2 * (ENTRY + BLOCK) as u64
+            );
             assert_eq!(decisions()?.eviction_rehits, 1);
             assert_eq!(
                 decisions()?.eviction_rehit_aligned_bytes,

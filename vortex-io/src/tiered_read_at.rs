@@ -204,6 +204,9 @@ pub struct TieredReadStats {
     pub memory_hits: EntryCount,
     /// Verified entries reported by Foyer as disk hits.
     pub disk_hits: EntryCount,
+    /// Serialized size of verified foreground disk hits, rounded to a
+    /// device page per entry. Excludes copies, scans and failed lookups.
+    pub disk_hit_aligned_bytes: u64,
     /// Entries populated from the pinned source.
     pub source_fills: EntryCount,
     /// Entries evicted from RAM, excluding replacements, removals and clears.
@@ -271,14 +274,16 @@ impl TieredReadCache {
     /// Open as in [`Self::open`], opting into selective disk reinsertion.
     ///
     /// A return separates two verified hits by one to eight RAM capacities
-    /// of verified payload (including fills). Recent needs one such return.
-    /// Deferred needs two initially and one more per subsequent opportunity.
+    /// of verified payload (including fills). Both policies need a new
+    /// return for each retention opportunity.
     /// Opportunities last four RAM capacities. A deferred RAM eviction must
     /// occur within four capacities of the last hit. History is bounded and
     /// process-local.
     /// It affects retention only. Lookups still check the full key and data.
     /// Page-rounded selections cost two bytes of fill credit per byte, with
-    /// credit capped at half the device capacity. Index writes are additional.
+    /// credit capped at half the device capacity. Deferred reserves up to
+    /// one region of that copy allowance for keys hit again in RAM after
+    /// deferral. Index writes are additional.
     /// Set `collect_stats` to include filter decisions in [`Self::stats`].
     pub async fn open_with_reinsertion(
         directory: &Path,
@@ -823,6 +828,10 @@ impl TieredReadAt {
                         let mut stats = counters.stats.lock();
                         if entry.source() == Source::Disk {
                             stats.disk_hits.record(entry.value());
+                            stats.disk_hit_aligned_bytes =
+                                stats.disk_hit_aligned_bytes.saturating_add(
+                                    reinsertion::aligned_bytes(entry.key(), entry.value()),
+                                );
                         } else {
                             stats.memory_hits.record(entry.value());
                         }

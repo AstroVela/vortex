@@ -27,47 +27,55 @@ fn state() -> State {
 }
 
 #[test]
-fn deferred_admission_confirms_long_intervals_then_requires_a_fresh_return_per_copy() {
-    let mut h = state();
-    h.policy = ReinsertionPolicy::Deferred;
-    h.fill(0, 4 * RAM);
-    let key = [8; BLOCK_KEY_BYTES];
-    h.hit(7, key, RAM);
-    h.hit(7, key, 3 * RAM);
-    assert!(h.select(7, PAGE, |_| true).is_none());
-    assert_eq!(h.stats.unwrap_or_default().deferred, 0);
-    h.hit(7, key, 8 * RAM + 1);
-    h.hit(7, key, 3 * RAM);
-    assert!(h.select(7, PAGE, |_| false).is_none());
-    h.hit(7, key, 3 * RAM);
-    assert!(h.select(7, PAGE, |_| false).is_some());
-    assert!(h.select(7, PAGE, |_| false).is_none());
-    h.hit(7, key, 3 * RAM);
-    assert!(h.select(7, PAGE, |_| false).is_some());
-    h.fill(7, RAM);
-    h.hit(7, key, RAM);
-    h.hit(7, key, 3 * RAM);
-    assert!(h.select(7, PAGE, |_| false).is_none());
-}
-
-#[test]
-fn deferred_first_copy_accepts_a_single_return_between_one_and_two_ram_capacities() {
+fn deferred_accepts_the_same_spaced_return_window_as_recent() {
     let key = [8; BLOCK_KEY_BYTES];
     for (gap, eligible) in [
         (RAM - 1, false),
         (RAM, true),
-        (2 * RAM, true),
-        (2 * RAM + 1, false),
+        (4 * RAM + PAGE, true),
+        (8 * RAM, true),
+        (8 * RAM + 1, false),
     ] {
         let mut h = state();
         h.policy = ReinsertionPolicy::Deferred;
-        h.fill(0, RAM);
+        h.fill(0, 8 * RAM);
         h.hit(7, key, PAGE);
         h.advance(gap - PAGE);
         h.hit(7, key, PAGE);
         assert_eq!(h.select(7, PAGE, |_| false).is_some(), eligible);
         assert!(h.select(7, PAGE, |_| false).is_none());
     }
+}
+
+#[test]
+fn only_hits_after_deferral_can_spend_reserved_credit() {
+    let mut h = state();
+    h.policy = ReinsertionPolicy::Deferred;
+    h.limit = 8 * PAGE as u64;
+    h.fill(9, 4 * PAGE);
+    let key = [7; BLOCK_KEY_BYTES];
+    h.hit(7, key, RAM);
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| false).is_some());
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| false).is_none());
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| true).is_none());
+    assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
+    assert_eq!(h.credit, 2 * PAGE as u64);
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| true).is_none());
+    h.hit(7, key, PAGE);
+    assert_eq!(h.evict(7, &key, Event::Evict, PAGE), Some(PAGE as u64));
+    assert_eq!(h.credit, 0);
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| true).is_none());
+    h.hit(7, key, PAGE);
+    assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
+    let stats = h.stats.unwrap_or_default();
+    assert_eq!(stats.selected, 2);
+    assert_eq!(stats.reserved_skips, 2);
+    assert_eq!(stats.over_budget, 3);
 }
 
 #[test]

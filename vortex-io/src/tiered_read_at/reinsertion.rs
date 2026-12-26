@@ -43,13 +43,21 @@ const WAYS: usize = 8;
 const MAX_SETS: usize = 8192;
 type Key = [u8; BLOCK_KEY_BYTES];
 
+fn encoded_size(key: &impl Code, value: &impl Code) -> usize {
+    HEADER + key.estimated_size() + value.estimated_size()
+}
+
+pub(super) fn aligned_bytes(key: &impl Code, value: &impl Code) -> u64 {
+    encoded_size(key, value).next_multiple_of(PAGE) as u64
+}
+
 /// Admission and copy timing at disk reclaim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReinsertionPolicy {
     /// Immediately read and rewrite eligible entries from disk.
     Recent,
-    /// Confirm longer reuse intervals with a second spaced return. Defer
-    /// resident entries until eviction and reuse the departing bytes.
+    /// Copy resident entries from RAM at eviction. Prioritize entries
+    /// hit again after deferral when write credit runs low.
     Deferred,
 }
 
@@ -65,6 +73,8 @@ pub struct ReinsertionStats {
     pub examined: u64,
     /// Recently reused entries declined for lack of write credit.
     pub over_budget: u64,
+    /// Subset declined solely to preserve credit for hits after deferral.
+    pub reserved_skips: u64,
     /// Entries selected for a copy attempt.
     pub selected: u64,
     /// Calls to Foyer's enqueue API. Includes drops under queue pressure.
@@ -99,9 +109,8 @@ pub struct ReinsertionStats {
 // Timestamps are below the high bit. A deferred slot uses it to store the
 // original serialized length instead. No extra entries or payloads are pinned.
 const DEFERRED: u64 = 1 << 63;
-// A spaced return needs at least two nonempty hits, so its timestamp
-// cannot be 1. Keep one prior return across copies without expanding Slot.
-const PRIOR_RETURN: u64 = 1;
+// Meaningful only in a deferred slot. Serialized lengths fit in one region.
+const REFRESHED: u64 = 1 << 62;
 
 struct Ticket {
     generation: u64,
@@ -215,7 +224,6 @@ impl State {
     fn hit(&mut self, hash: u64, key: Key, bytes: usize) {
         let now = self.advance(bytes);
         let ram = self.ram;
-        let confirm = self.policy == ReinsertionPolicy::Deferred;
         let set = self.set(hash);
         let mut oldest = 0;
         for i in 0..WAYS {
@@ -231,20 +239,12 @@ impl State {
                     return;
                 }
                 let distance = now - slot.hit;
-                if slot.reuse < DEFERRED {
-                    if distance > ram.saturating_mul(8) {
-                        slot.reuse = 0;
-                    } else if distance >= ram {
-                        // A key returning within two RAM capacities can be
-                        // reclaimed before its next hit. For longer intervals,
-                        // wait for another return before paying for a copy.
-                        slot.reuse =
-                            if confirm && slot.reuse == 0 && distance > ram.saturating_mul(2) {
-                                PRIOR_RETURN
-                            } else {
-                                now
-                            };
-                    }
+                if slot.reuse >= DEFERRED {
+                    slot.reuse |= REFRESHED;
+                } else if distance > ram.saturating_mul(8) {
+                    slot.reuse = 0;
+                } else if distance >= ram {
+                    slot.reuse = now;
                 }
                 slot.hit = now;
                 return;
@@ -296,10 +296,10 @@ impl State {
         // One return can sponsor at most one copy. The next reclaim needs fresh evidence.
         let key = slot.key;
         let hit = slot.hit;
-        if slot.reuse <= PRIOR_RETURN || slot.reuse >= DEFERRED {
+        if slot.reuse == 0 || slot.reuse >= DEFERRED {
             return None;
         }
-        let reuse = std::mem::replace(&mut slot.reuse, if deferred { PRIOR_RETURN } else { 0 });
+        let reuse = std::mem::take(&mut slot.reuse);
         if now - reuse > window {
             return None;
         }
@@ -310,7 +310,7 @@ impl State {
             }
             return None;
         }
-        self.charge(size)?;
+        self.charge(size, false)?;
         Some((key, hit))
     }
 
@@ -324,22 +324,33 @@ impl State {
             .set(hash)
             .iter_mut()
             .find(|slot| slot.hash == hash && slot.key == *key && slot.reuse >= DEFERRED)?;
-        let size = usize::try_from(std::mem::take(&mut slot.reuse) - DEFERRED).ok()?;
+        let pending = std::mem::take(&mut slot.reuse);
+        let size = usize::try_from(pending & !(DEFERRED | REFRESHED)).ok()?;
         // A hit while resident refreshes the window. Removal, replacement
         // and shutdown revoke the decision without consuming write credit.
         if reason != Event::Evict || size != actual || now - slot.hit > window {
             return None;
         }
-        slot.reuse = PRIOR_RETURN;
-        self.charge(size)
+        self.charge(size, pending & REFRESHED != 0)
     }
 
-    fn charge(&mut self, size: usize) -> Option<u64> {
+    fn charge(&mut self, size: usize, refreshed: bool) -> Option<u64> {
         let aligned = size.checked_next_multiple_of(PAGE)? as u64;
+        // Leave at most a region (and at most a quarter of the maximum
+        // copy allowance) for entries used again after their region left.
+        let reserve = if self.policy == ReinsertionPolicy::Deferred && !refreshed {
+            (DISK_REGION_BYTES as u64).min(self.limit / 8)
+        } else {
+            0
+        };
+        let available = self.credit / 2;
         // No credit for rewrites. Even a fully hot device must make progress.
-        if aligned == 0 || aligned > self.credit / 2 {
+        if aligned == 0 || aligned > available.saturating_sub(reserve) {
             if let Some(stats) = &mut self.stats {
                 stats.over_budget = stats.over_budget.saturating_add(1);
+                if aligned != 0 && aligned <= available {
+                    stats.reserved_skips = stats.reserved_skips.saturating_add(1);
+                }
             }
             return None;
         }
@@ -532,9 +543,7 @@ impl RecentReuse {
                 return;
             };
             let entry = writer.pieces.insert(loaded_key, value);
-            if entry.hash() != hash
-                || HEADER + entry.key().estimated_size() + entry.value().estimated_size() != size
-            {
+            if entry.hash() != hash || encoded_size(entry.key(), entry.value()) != size {
                 return;
             }
             let mut state = writer.state.lock();
@@ -566,7 +575,7 @@ impl EventListener for OnLeave {
         let Some(writer) = self.0.upgrade() else {
             return;
         };
-        let size = HEADER + key.estimated_size() + value.estimated_size();
+        let size = encoded_size(key, value);
         let Ok(key) = Key::try_from(key.as_slice()) else {
             return;
         };
