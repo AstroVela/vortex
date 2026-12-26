@@ -27,27 +27,47 @@ fn state() -> State {
 }
 
 #[test]
-fn deferred_admission_needs_two_spaced_returns_then_one_fresh_return_per_copy() {
+fn deferred_admission_confirms_long_intervals_then_requires_a_fresh_return_per_copy() {
     let mut h = state();
     h.policy = ReinsertionPolicy::Deferred;
     h.fill(0, 4 * RAM);
     let key = [8; BLOCK_KEY_BYTES];
     h.hit(7, key, RAM);
-    h.hit(7, key, RAM);
+    h.hit(7, key, 3 * RAM);
     assert!(h.select(7, PAGE, |_| true).is_none());
     assert_eq!(h.stats.unwrap_or_default().deferred, 0);
     h.hit(7, key, 8 * RAM + 1);
-    h.hit(7, key, RAM);
+    h.hit(7, key, 3 * RAM);
     assert!(h.select(7, PAGE, |_| false).is_none());
-    h.hit(7, key, RAM);
+    h.hit(7, key, 3 * RAM);
     assert!(h.select(7, PAGE, |_| false).is_some());
     assert!(h.select(7, PAGE, |_| false).is_none());
-    h.hit(7, key, RAM);
+    h.hit(7, key, 3 * RAM);
     assert!(h.select(7, PAGE, |_| false).is_some());
     h.fill(7, RAM);
     h.hit(7, key, RAM);
-    h.hit(7, key, RAM);
+    h.hit(7, key, 3 * RAM);
     assert!(h.select(7, PAGE, |_| false).is_none());
+}
+
+#[test]
+fn deferred_first_copy_accepts_a_single_return_between_one_and_two_ram_capacities() {
+    let key = [8; BLOCK_KEY_BYTES];
+    for (gap, eligible) in [
+        (RAM - 1, false),
+        (RAM, true),
+        (2 * RAM, true),
+        (2 * RAM + 1, false),
+    ] {
+        let mut h = state();
+        h.policy = ReinsertionPolicy::Deferred;
+        h.fill(0, RAM);
+        h.hit(7, key, PAGE);
+        h.advance(gap - PAGE);
+        h.hit(7, key, PAGE);
+        assert_eq!(h.select(7, PAGE, |_| false).is_some(), eligible);
+        assert!(h.select(7, PAGE, |_| false).is_none());
+    }
 }
 
 #[test]

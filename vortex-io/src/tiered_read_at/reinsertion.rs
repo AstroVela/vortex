@@ -48,8 +48,8 @@ type Key = [u8; BLOCK_KEY_BYTES];
 pub enum ReinsertionPolicy {
     /// Immediately read and rewrite eligible entries from disk.
     Recent,
-    /// Require a second spaced return before first admission. Defer resident
-    /// entries until eviction and reuse the departing bytes.
+    /// Confirm longer reuse intervals with a second spaced return. Defer
+    /// resident entries until eviction and reuse the departing bytes.
     Deferred,
 }
 
@@ -235,11 +235,15 @@ impl State {
                     if distance > ram.saturating_mul(8) {
                         slot.reuse = 0;
                     } else if distance >= ram {
-                        slot.reuse = if confirm && slot.reuse == 0 {
-                            PRIOR_RETURN
-                        } else {
-                            now
-                        };
+                        // A key returning within two RAM capacities can be
+                        // reclaimed before its next hit. For longer intervals,
+                        // wait for another return before paying for a copy.
+                        slot.reuse =
+                            if confirm && slot.reuse == 0 && distance > ram.saturating_mul(2) {
+                                PRIOR_RETURN
+                            } else {
+                                now
+                            };
                     }
                 }
                 slot.hit = now;
