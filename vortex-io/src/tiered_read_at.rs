@@ -270,9 +270,12 @@ impl TieredReadCache {
 
     /// Open as in [`Self::open`], opting into selective disk reinsertion.
     ///
-    /// Two verified hits separated by one to eight RAM capacities of verified
-    /// payload (including fills) earn one reinsertion opportunity, valid for
-    /// four RAM capacities. History is bounded, process-local and hash-based.
+    /// A return separates two verified hits by one to eight RAM capacities
+    /// of verified payload (including fills). Recent needs one such return.
+    /// Deferred needs two initially and one more per subsequent opportunity.
+    /// Opportunities last four RAM capacities. A deferred RAM eviction must
+    /// occur within four capacities of the last hit. History is bounded and
+    /// process-local.
     /// It affects retention only. Lookups still check the full key and data.
     /// Page-rounded selections cost two bytes of fill credit per byte, with
     /// credit capped at half the device capacity. Index writes are additional.
@@ -800,12 +803,10 @@ impl TieredReadAt {
 
     async fn probe_block(&self, request: BlockRequest) -> Option<BlockRequest> {
         // A probe in progress when a rewrite is submitted may return the old address.
-        let generation = self
-            .cache
-            .reinsertion
-            .as_ref()
-            .and_then(RecentReuse::generation);
-        match self.cache.blocks.get(&request.key).await {
+        let probe = self.cache.reinsertion.as_ref().and_then(RecentReuse::probe);
+        let result = self.cache.blocks.get(&request.key).await;
+        let generation = probe.and_then(reinsertion::Probe::finish);
+        match result {
             Ok(Some(entry)) => {
                 if self.valid_block(request.block, entry.value()) {
                     if let Some(reuse) = &self.cache.reinsertion {

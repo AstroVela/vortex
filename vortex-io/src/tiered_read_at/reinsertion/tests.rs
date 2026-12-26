@@ -13,6 +13,7 @@ const RAM: usize = 4 * PAGE;
 
 fn state() -> State {
     State {
+        policy: ReinsertionPolicy::Recent,
         blocks: Weak::new(),
         sets: Box::new([[Slot::EMPTY; WAYS]]),
         now: 0,
@@ -26,6 +27,30 @@ fn state() -> State {
 }
 
 #[test]
+fn deferred_admission_needs_two_spaced_returns_then_one_fresh_return_per_copy() {
+    let mut h = state();
+    h.policy = ReinsertionPolicy::Deferred;
+    h.fill(0, 4 * RAM);
+    let key = [8; BLOCK_KEY_BYTES];
+    h.hit(7, key, RAM);
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| true).is_none());
+    assert_eq!(h.stats.unwrap_or_default().deferred, 0);
+    h.hit(7, key, 8 * RAM + 1);
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| false).is_none());
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| false).is_some());
+    assert!(h.select(7, PAGE, |_| false).is_none());
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| false).is_some());
+    h.fill(7, RAM);
+    h.hit(7, key, RAM);
+    h.hit(7, key, RAM);
+    assert!(h.select(7, PAGE, |_| false).is_none());
+}
+
+#[test]
 fn deferred_copies_charge_only_fresh_evictions_once() {
     let key = [7; BLOCK_KEY_BYTES];
     for (reason, age, keep) in [
@@ -36,7 +61,9 @@ fn deferred_copies_charge_only_fresh_evictions_once() {
         (Event::Clear, 0, false),
     ] {
         let mut h = state();
+        h.policy = ReinsertionPolicy::Deferred;
         h.fill(0, 2 * RAM);
+        h.hit(7, key, RAM);
         h.hit(7, key, RAM);
         h.hit(7, key, RAM);
         assert!(h.select(7, PAGE + 1, |k| k == &key).is_none());
@@ -68,6 +95,8 @@ fn deferred_copies_expire_on_refill_shutdown_or_clock_reset() {
     let key = [0; BLOCK_KEY_BYTES];
     for action in 0..3 {
         let mut h = state();
+        h.policy = ReinsertionPolicy::Deferred;
+        h.hit(7, key, RAM);
         h.hit(7, key, RAM);
         h.hit(7, key, RAM);
         assert!(h.select(7, PAGE, |_| true).is_none());
@@ -91,23 +120,50 @@ fn only_the_first_verified_disk_return_after_each_submission_counts() {
     h.submitted(key, 4096, false);
     h.hit(7, key, RAM);
     h.disk_hit(&[1; BLOCK_KEY_BYTES], 1);
-    h.disk_hit(&key, 0);
     assert_eq!(h.stats.unwrap_or_default().disk_rehits, 0);
     h.disk_hit(&key, 1);
     h.disk_hit(&key, 1);
     h.submitted(key, 8192, true);
     h.submitted(key, 8192, true);
-    h.disk_hit(&key, 2);
     assert_eq!(h.stats.unwrap_or_default().disk_rehits, 1);
     h.disk_hit(&key, 3);
     let stats = h.stats.unwrap_or_default();
     assert_eq!(stats.enqueue_attempts, 3);
     assert_eq!(stats.eviction_enqueues, 2);
+    assert_eq!(stats.eviction_aligned_bytes, 16384);
+    assert_eq!(stats.eviction_rehits, 1);
+    assert_eq!(stats.eviction_rehit_aligned_bytes, 8192);
     assert_eq!(stats.disk_rehits, 2);
-    assert_eq!(stats.tracking_gaps, 2);
+    assert_eq!(stats.tracking_gaps, 0);
     assert_eq!(stats.enqueued_aligned_bytes, 20480);
     assert_eq!(stats.rehit_aligned_bytes, 12288);
     assert!(h.unhit.is_empty());
+}
+
+#[test]
+fn cancelled_or_overlapping_probes_invalidate_even_a_later_retry() {
+    let key = [0; BLOCK_KEY_BYTES];
+    for cancel in [true, false] {
+        let h = Mutex::new(state());
+        let probe = Probe {
+            state: &h,
+            generation: Some(0),
+        };
+        if cancel {
+            drop(probe);
+            h.lock().submitted(key, 4096, false);
+        } else {
+            h.lock().submitted(key, 4096, false);
+            if let Some(generation) = probe.finish() {
+                h.lock().disk_hit(&key, generation);
+            }
+        }
+        h.lock().disk_hit(&key, 1);
+        let stats = h.lock().stats.unwrap_or_default();
+        assert_eq!(stats.tracking_gaps, 1);
+        assert_eq!(stats.disk_rehits, 0);
+        assert_eq!(stats.enqueue_attempts, 1);
+    }
 }
 
 #[test]

@@ -43,12 +43,13 @@ const WAYS: usize = 8;
 const MAX_SETS: usize = 8192;
 type Key = [u8; BLOCK_KEY_BYTES];
 
-/// What to do if a recently reused entry is still in RAM at disk reclaim.
+/// Admission and copy timing at disk reclaim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReinsertionPolicy {
     /// Immediately read and rewrite eligible entries from disk.
     Recent,
-    /// Defer resident entries until eviction and reuse the departing bytes.
+    /// Require a second spaced return before first admission. Defer resident
+    /// entries until eviction and reuse the departing bytes.
     Deferred,
 }
 
@@ -74,6 +75,8 @@ pub struct ReinsertionStats {
     pub deferred: u64,
     /// Enqueue attempts made directly from RAM eviction callbacks.
     pub eviction_enqueues: u64,
+    /// Page-rounded entry bytes submitted by eviction callbacks.
+    pub eviction_aligned_bytes: u64,
     /// Page-rounded entry bytes submitted to Foyer, excluding index pages.
     pub enqueued_aligned_bytes: u64,
     /// Completed device read request sizes during copy loads, including errors.
@@ -84,17 +87,26 @@ pub struct ReinsertionStats {
     pub disk_rehits: u64,
     /// Page-rounded entry bytes of those distinct submissions.
     pub rehit_aligned_bytes: u64,
-    /// Ambiguous overlapping reads or tracking overflows. Excluded from hits.
+    /// Subset of disk returns served by submissions from RAM eviction.
+    pub eviction_rehits: u64,
+    /// Page-rounded entry bytes of this subset.
+    pub eviction_rehit_aligned_bytes: u64,
+    /// Cancelled or ambiguous probes and tracking overflows. Discard rehit
+    /// measurements for the open cache if nonzero.
     pub tracking_gaps: u64,
 }
 
 // Timestamps are below the high bit. A deferred slot uses it to store the
 // original serialized length instead. No extra entries or payloads are pinned.
 const DEFERRED: u64 = 1 << 63;
+// A spaced return needs at least two nonempty hits, so its timestamp
+// cannot be 1. Keep one prior return across copies without expanding Slot.
+const PRIOR_RETURN: u64 = 1;
 
 struct Ticket {
     generation: u64,
     aligned: u64,
+    eviction: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +128,7 @@ impl Slot {
 }
 
 struct State {
+    policy: ReinsertionPolicy,
     blocks: Weak<BlockCache>,
     sets: Box<[[Slot; WAYS]]>,
     now: u64,
@@ -138,6 +151,10 @@ impl State {
         stats.enqueued_aligned_bytes = stats.enqueued_aligned_bytes.saturating_add(aligned);
         if eviction {
             stats.eviction_enqueues = stats.eviction_enqueues.saturating_add(1);
+            stats.eviction_aligned_bytes = stats.eviction_aligned_bytes.saturating_add(aligned);
+        }
+        if stats.tracking_gaps != 0 {
+            return;
         }
         if self.unhit.len() >= MAX_SETS * WAYS && !self.unhit.contains_key(&key) {
             stats.tracking_gaps = stats.tracking_gaps.saturating_add(1);
@@ -148,12 +165,16 @@ impl State {
             Ticket {
                 generation: stats.enqueue_attempts,
                 aligned,
+                eviction,
             },
         );
     }
 
     fn disk_hit(&mut self, key: &Key, generation: u64) {
         let Some(stats) = &mut self.stats else { return };
+        if stats.tracking_gaps != 0 {
+            return;
+        }
         let Some(ticket) = self.unhit.get(key) else {
             return;
         };
@@ -163,6 +184,12 @@ impl State {
         }
         stats.disk_rehits = stats.disk_rehits.saturating_add(1);
         stats.rehit_aligned_bytes = stats.rehit_aligned_bytes.saturating_add(ticket.aligned);
+        if ticket.eviction {
+            stats.eviction_rehits = stats.eviction_rehits.saturating_add(1);
+            stats.eviction_rehit_aligned_bytes = stats
+                .eviction_rehit_aligned_bytes
+                .saturating_add(ticket.aligned);
+        }
         self.unhit.remove(key);
     }
 
@@ -188,6 +215,7 @@ impl State {
     fn hit(&mut self, hash: u64, key: Key, bytes: usize) {
         let now = self.advance(bytes);
         let ram = self.ram;
+        let confirm = self.policy == ReinsertionPolicy::Deferred;
         let set = self.set(hash);
         let mut oldest = 0;
         for i in 0..WAYS {
@@ -203,8 +231,16 @@ impl State {
                     return;
                 }
                 let distance = now - slot.hit;
-                if slot.reuse < DEFERRED && (ram..=ram.saturating_mul(8)).contains(&distance) {
-                    slot.reuse = now;
+                if slot.reuse < DEFERRED {
+                    if distance > ram.saturating_mul(8) {
+                        slot.reuse = 0;
+                    } else if distance >= ram {
+                        slot.reuse = if confirm && slot.reuse == 0 {
+                            PRIOR_RETURN
+                        } else {
+                            now
+                        };
+                    }
                 }
                 slot.hit = now;
                 return;
@@ -239,7 +275,7 @@ impl State {
         size: usize,
         resident: impl FnOnce(&Key) -> bool,
     ) -> Option<(Key, u64)> {
-        // Include the final retirement during close for publication accounting.
+        // Include callbacks during close, even though new copies are forbidden.
         if let Some(stats) = &mut self.stats {
             stats.examined = stats.examined.saturating_add(1);
         }
@@ -248,6 +284,7 @@ impl State {
         }
         let now = self.now;
         let window = self.ram.saturating_mul(4);
+        let deferred = self.policy == ReinsertionPolicy::Deferred;
         let slot = self
             .set(hash)
             .iter_mut()
@@ -255,14 +292,14 @@ impl State {
         // One return can sponsor at most one copy. The next reclaim needs fresh evidence.
         let key = slot.key;
         let hit = slot.hit;
-        if slot.reuse >= DEFERRED {
+        if slot.reuse <= PRIOR_RETURN || slot.reuse >= DEFERRED {
             return None;
         }
-        let reuse = std::mem::take(&mut slot.reuse);
-        if reuse == 0 || now - reuse > window {
+        let reuse = std::mem::replace(&mut slot.reuse, if deferred { PRIOR_RETURN } else { 0 });
+        if now - reuse > window {
             return None;
         }
-        if resident(&key) {
+        if deferred && resident(&key) {
             slot.reuse = DEFERRED | size as u64;
             if let Some(stats) = &mut self.stats {
                 stats.deferred = stats.deferred.saturating_add(1);
@@ -289,6 +326,7 @@ impl State {
         if reason != Event::Evict || size != actual || now - slot.hit > window {
             return None;
         }
+        slot.reuse = PRIOR_RETURN;
         self.charge(size)
     }
 
@@ -318,7 +356,6 @@ impl State {
 
 // The filter is owned by Foyer, so its reference back to the cache must be weak.
 struct Rewriter {
-    policy: ReinsertionPolicy,
     copy_reads: Option<Arc<AtomicU64>>,
     state: Mutex<State>,
     pending: Arc<Semaphore>,
@@ -327,6 +364,29 @@ struct Rewriter {
 
 #[derive(Clone)]
 pub(super) struct RecentReuse(Arc<Rewriter>);
+
+pub(super) struct Probe<'a> {
+    state: &'a Mutex<State>,
+    generation: Option<u64>,
+}
+
+impl Probe<'_> {
+    pub(super) fn finish(mut self) -> Option<u64> {
+        self.generation.take()
+    }
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        // Foyer can keep the old disk fetch alive after cancellation. A
+        // retry that joined it cannot certify a later copy of the same key.
+        if self.generation.is_some()
+            && let Some(stats) = &mut self.state.lock().stats
+        {
+            stats.tracking_gaps = stats.tracking_gaps.saturating_add(1);
+        }
+    }
+}
 
 impl fmt::Debug for RecentReuse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -347,6 +407,7 @@ impl RecentReuse {
             ..Default::default()
         });
         let state = State {
+            policy,
             blocks: Weak::new(),
             sets,
             now: 0,
@@ -365,7 +426,6 @@ impl RecentReuse {
             .with_filter(|_: &Vec<u8>, _: &Bytes| false)
             .build();
         Self(Arc::new(Rewriter {
-            policy,
             copy_reads: collect_stats.then(Arc::default),
             state: Mutex::new(state),
             pending: Arc::new(Semaphore::new(DISK_REGION_BYTES)),
@@ -374,16 +434,23 @@ impl RecentReuse {
     }
 
     pub(super) fn policy(&self) -> ReinsertionPolicy {
-        self.0.policy
+        self.0.state.lock().policy
     }
 
     pub(super) fn listener(&self) -> Arc<impl EventListener<Key = Vec<u8>, Value = Bytes>> {
         Arc::new(OnLeave(Arc::downgrade(&self.0)))
     }
 
-    pub(super) fn generation(&self) -> Option<u64> {
+    pub(super) fn probe(&self) -> Option<Probe<'_>> {
         self.0.copy_reads.as_ref()?;
-        self.0.state.lock().stats.map(|s| s.enqueue_attempts)
+        let stats = self.0.state.lock().stats?;
+        if stats.tracking_gaps != 0 {
+            return None;
+        }
+        Some(Probe {
+            state: &self.0.state,
+            generation: Some(stats.enqueue_attempts),
+        })
     }
 
     pub(super) fn disk_hit(&self, key: &[u8], generation: u64) {
@@ -436,9 +503,8 @@ impl RecentReuse {
     fn rewrite(&self, hash: u64, size: usize) -> Option<()> {
         let mut state = self.0.state.lock();
         let blocks = state.blocks.upgrade()?;
-        let (key, hit) = state.select(hash, size, |key| {
-            self.policy() == ReinsertionPolicy::Deferred && blocks.memory().contains(key.as_slice())
-        })?;
+        let (key, hit) =
+            state.select(hash, size, |key| blocks.memory().contains(key.as_slice()))?;
         let aligned = u32::try_from(size.checked_next_multiple_of(PAGE)?).ok()?;
         let permit = Arc::clone(&self.0.pending)
             .try_acquire_many_owned(aligned)

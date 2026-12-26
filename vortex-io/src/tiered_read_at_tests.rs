@@ -684,7 +684,7 @@ async fn deferred_reclaim_writes_only_on_eviction_without_rereading_the_device()
                 .ok_or_else(|| vortex_err!("Missing decisions"))
         };
         for i in 0..52 {
-            if i == 32 || i >= 39 {
+            if i == 31 || i == 35 || i >= 39 {
                 reader.read_at(0, 1, Alignment::none()).await?;
             }
             reader
@@ -719,6 +719,11 @@ async fn deferred_reclaim_writes_only_on_eviction_without_rereading_the_device()
             );
             assert_eq!(stats(&cache)?.source_fills, before.source_fills);
             assert_eq!(decisions()?.disk_rehits, 1);
+            assert_eq!(decisions()?.eviction_rehits, 1);
+            assert_eq!(
+                decisions()?.eviction_rehit_aligned_bytes,
+                (ENTRY + BLOCK) as u64
+            );
             assert_eq!(decisions()?.rehit_aligned_bytes, (ENTRY + BLOCK) as u64);
         }
         drop(reader);
