@@ -780,7 +780,13 @@ impl TieredReadAt {
             && self.valid_block(block, entry.value())
         {
             if let Some(reuse) = &self.cache.reinsertion {
-                reuse.hit(entry.hash(), entry.key(), entry.value().len());
+                reuse.hit(
+                    entry.hash(),
+                    entry.key(),
+                    entry.value().len(),
+                    Source::Memory,
+                    None,
+                );
             }
             if let Some(counters) = &self.cache.counters {
                 counters.stats.lock().memory_hits.record(entry.value());
@@ -815,12 +821,13 @@ impl TieredReadAt {
             Ok(Some(entry)) => {
                 if self.valid_block(request.block, entry.value()) {
                     if let Some(reuse) = &self.cache.reinsertion {
-                        if entry.source() == Source::Disk
-                            && let Some(generation) = generation
-                        {
-                            reuse.disk_hit(entry.key(), generation);
-                        }
-                        reuse.hit(entry.hash(), entry.key(), entry.value().len());
+                        reuse.hit(
+                            entry.hash(),
+                            entry.key(),
+                            entry.value().len(),
+                            entry.source(),
+                            generation,
+                        );
                     }
                     if let Some(counters) = &self.cache.counters {
                         // get() only probes Foyer. A concurrent fill may have

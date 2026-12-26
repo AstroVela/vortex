@@ -39,9 +39,9 @@ fn deferred_accepts_the_same_spaced_return_window_as_recent() {
         let mut h = state();
         h.policy = ReinsertionPolicy::Deferred;
         h.fill(0, 8 * RAM);
-        h.hit(7, key, PAGE);
+        h.hit(7, key, PAGE, Source::Memory);
         h.advance(gap - PAGE);
-        h.hit(7, key, PAGE);
+        h.hit(7, key, PAGE, Source::Memory);
         assert_eq!(h.select(7, PAGE, |_| false).is_some(), eligible);
         assert!(h.select(7, PAGE, |_| false).is_none());
     }
@@ -54,23 +54,23 @@ fn only_hits_after_deferral_can_spend_reserved_credit() {
     h.limit = 8 * PAGE as u64;
     h.fill(9, 4 * PAGE);
     let key = [7; BLOCK_KEY_BYTES];
-    h.hit(7, key, RAM);
-    h.hit(7, key, RAM);
+    h.hit(7, key, RAM, Source::Memory);
+    h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| false).is_some());
-    h.hit(7, key, RAM);
+    h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| false).is_none());
-    h.hit(7, key, RAM);
+    h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| true).is_none());
     assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
     assert_eq!(h.credit, 2 * PAGE as u64);
-    h.hit(7, key, RAM);
+    h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| true).is_none());
-    h.hit(7, key, PAGE);
+    h.hit(7, key, PAGE, Source::Memory);
     assert_eq!(h.evict(7, &key, Event::Evict, PAGE), Some(PAGE as u64));
     assert_eq!(h.credit, 0);
-    h.hit(7, key, RAM);
+    h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| true).is_none());
-    h.hit(7, key, PAGE);
+    h.hit(7, key, PAGE, Source::Memory);
     assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
     let stats = h.stats.unwrap_or_default();
     assert_eq!(stats.selected, 2);
@@ -91,12 +91,12 @@ fn deferred_copies_charge_only_fresh_evictions_once() {
         let mut h = state();
         h.policy = ReinsertionPolicy::Deferred;
         h.fill(0, 2 * RAM);
-        h.hit(7, key, RAM);
-        h.hit(7, key, RAM);
-        h.hit(7, key, RAM);
+        h.hit(7, key, RAM, Source::Memory);
+        h.hit(7, key, RAM, Source::Memory);
+        h.hit(7, key, RAM, Source::Memory);
         assert!(h.select(7, PAGE + 1, |k| k == &key).is_none());
         assert_eq!(h.credit, (2 * RAM) as u64);
-        h.hit(7, key, RAM);
+        h.hit(7, key, RAM, Source::Memory);
         assert!(h.select(7, 1, |_| false).is_none());
         h.advance(age);
         assert!(
@@ -119,25 +119,57 @@ fn deferred_copies_charge_only_fresh_evictions_once() {
 }
 
 #[test]
-fn deferred_copies_expire_on_refill_shutdown_or_clock_reset() {
-    let key = [0; BLOCK_KEY_BYTES];
-    for action in 0..3 {
+fn a_racing_disk_promotion_does_not_qualify_for_reserved_credit() {
+    let key = [4; BLOCK_KEY_BYTES];
+    for memory_hit in [false, true] {
         let mut h = state();
         h.policy = ReinsertionPolicy::Deferred;
-        h.hit(7, key, RAM);
-        h.hit(7, key, RAM);
-        h.hit(7, key, RAM);
+        h.fill(0, 2 * PAGE);
+        h.hit(4, key, RAM, Source::Disk);
+        h.hit(4, key, RAM, Source::Disk);
+        assert!(h.select(4, PAGE, |_| true).is_none());
+        assert_eq!(h.stats.unwrap_or_default().deferred, 1);
+        h.hit(4, key, PAGE, Source::Disk);
+        if memory_hit {
+            h.hit(4, key, PAGE, Source::Memory);
+        }
+        assert_eq!(
+            h.evict(4, &key, Event::Evict, PAGE),
+            memory_hit.then_some(PAGE as u64)
+        );
+        assert_eq!(
+            h.stats.unwrap_or_default().reserved_skips,
+            u64::from(!memory_hit)
+        );
+    }
+}
+
+#[test]
+fn deferred_copies_expire_on_refill_shutdown_or_clock_reset() {
+    let key = [0; BLOCK_KEY_BYTES];
+    for action in 0..4 {
+        let mut h = state();
+        h.policy = ReinsertionPolicy::Deferred;
+        h.fill(2, 8 * RAM);
+        h.hit(7, key, RAM, Source::Memory);
+        h.hit(7, key, RAM, Source::Memory);
+        h.hit(7, key, RAM, Source::Memory);
         assert!(h.select(7, PAGE, |_| true).is_none());
-        h.fill(2, RAM);
+        assert_eq!(h.stats.unwrap_or_default().deferred, 1);
         match action {
             0 => h.fill(7, PAGE),
             1 => h.closing = true,
-            _ => {
+            2 => {
                 h.now = DEFERRED - 1;
                 h.advance(PAGE);
             }
+            _ => {}
         }
-        assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
+        assert_eq!(
+            h.evict(7, &key, Event::Evict, PAGE),
+            (action == 3).then_some(PAGE as u64)
+        );
+        assert_eq!(h.stats.unwrap_or_default().over_budget, 0);
     }
 }
 
@@ -146,7 +178,7 @@ fn only_the_first_verified_disk_return_after_each_submission_counts() {
     let mut h = state();
     let key = [0; BLOCK_KEY_BYTES];
     h.submitted(key, 4096, false);
-    h.hit(7, key, RAM);
+    h.hit(7, key, RAM, Source::Memory);
     h.disk_hit(&[1; BLOCK_KEY_BYTES], 1);
     assert_eq!(h.stats.unwrap_or_default().disk_rehits, 0);
     h.disk_hit(&key, 1);
@@ -199,17 +231,17 @@ fn only_a_recent_spaced_return_earns_one_copy() {
     let mut h = state();
     h.fill(0, RAM);
     assert!(h.select(0, PAGE, |_| false).is_none());
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     assert!(h.select(0, PAGE, |_| false).is_none());
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     assert!(h.select(0, PAGE, |_| false).is_none());
-    h.hit(1, [0; BLOCK_KEY_BYTES], RAM - PAGE);
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(1, [0; BLOCK_KEY_BYTES], RAM - PAGE, Source::Memory);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     assert!(h.select(0, PAGE, |_| false).is_some());
     assert!(h.select(0, PAGE, |_| false).is_none());
-    h.hit(1, [0; BLOCK_KEY_BYTES], RAM);
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(1, [0; BLOCK_KEY_BYTES], RAM, Source::Memory);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     h.fill(0, PAGE);
     assert!(h.select(0, PAGE, |_| false).is_none());
 }
@@ -223,9 +255,9 @@ fn expiry_and_return_windows_include_their_boundaries() {
     ] {
         let mut h = state();
         h.fill(1, RAM);
-        h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
-        h.hit(1, [0; BLOCK_KEY_BYTES], gap - PAGE);
-        h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+        h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
+        h.hit(1, [0; BLOCK_KEY_BYTES], gap - PAGE, Source::Memory);
+        h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
         h.advance(age);
         assert_eq!(h.select(0, PAGE, |_| false).is_some(), keep);
     }
@@ -237,19 +269,19 @@ fn budget_rounds_up_and_cannot_be_replenished_by_hits() {
     h.limit = (4 * PAGE) as u64;
     h.fill(1, 2 * RAM);
     for _ in 0..3 {
-        h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
-        h.hit(1, [0; BLOCK_KEY_BYTES], RAM - PAGE);
+        h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
+        h.hit(1, [0; BLOCK_KEY_BYTES], RAM - PAGE, Source::Memory);
     }
     assert!(h.select(0, PAGE + 1, |_| false).is_some());
     assert_eq!(h.credit, 0);
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     assert!(h.select(0, 1, |_| false).is_none());
     let stats = h.stats.unwrap_or_default();
     assert_eq!(stats.over_budget, 1);
     assert_eq!(stats.selected, 1);
     assert_eq!(stats.selected_aligned_bytes, (2 * PAGE) as u64);
     h.fill(1, RAM);
-    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(0, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     h.closing = true;
     assert!(h.select(0, 1, |_| false).is_none());
 }
@@ -258,15 +290,15 @@ fn budget_rounds_up_and_cannot_be_replenished_by_hits() {
 fn set_pressure_and_clock_wrap_forget_old_hashes() {
     let mut h = state();
     h.fill(2, RAM);
-    h.hit(1, [0; BLOCK_KEY_BYTES], PAGE);
-    h.hit(1, [0; BLOCK_KEY_BYTES], RAM);
+    h.hit(1, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
+    h.hit(1, [0; BLOCK_KEY_BYTES], RAM, Source::Memory);
     for hash in 2..=(WAYS as u64 + 1) {
-        h.hit(hash, [0; BLOCK_KEY_BYTES], PAGE);
+        h.hit(hash, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     }
     assert!(h.select(1, PAGE, |_| false).is_none());
-    h.hit(2, [0; BLOCK_KEY_BYTES], RAM);
+    h.hit(2, [0; BLOCK_KEY_BYTES], RAM, Source::Memory);
     h.now = u64::MAX;
-    h.hit(2, [0; BLOCK_KEY_BYTES], PAGE);
+    h.hit(2, [0; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     assert!(h.select(2, PAGE, |_| false).is_none());
     assert_eq!(h.now, PAGE as u64);
 }
@@ -275,10 +307,10 @@ fn set_pressure_and_clock_wrap_forget_old_hashes() {
 fn hash_collision_and_concurrent_fill_cannot_inherit_a_return() {
     let mut h = state();
     h.fill(7, RAM);
-    h.hit(7, [1; BLOCK_KEY_BYTES], PAGE);
-    h.hit(7, [2; BLOCK_KEY_BYTES], RAM);
+    h.hit(7, [1; BLOCK_KEY_BYTES], PAGE, Source::Memory);
+    h.hit(7, [2; BLOCK_KEY_BYTES], RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| false).is_none());
-    h.hit(7, [2; BLOCK_KEY_BYTES], RAM);
+    h.hit(7, [2; BLOCK_KEY_BYTES], RAM, Source::Memory);
     let time = h.now;
     assert_eq!(
         h.select(7, PAGE, |_| false),
@@ -286,7 +318,7 @@ fn hash_collision_and_concurrent_fill_cannot_inherit_a_return() {
     );
     assert!(h.still_current(7, time));
     h.fill(7, PAGE);
-    h.hit(7, [2; BLOCK_KEY_BYTES], PAGE);
+    h.hit(7, [2; BLOCK_KEY_BYTES], PAGE, Source::Memory);
     assert!(!h.still_current(7, time));
 }
 

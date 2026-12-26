@@ -634,6 +634,11 @@ async fn reclamation_preserves_only_the_reused_entry_across_restart() -> VortexR
             assert_eq!(reuse.selected, 1);
             assert_eq!(reuse.enqueue_attempts, 1);
             assert_eq!(reuse.selected_aligned_bytes, (ENTRY + BLOCK) as u64);
+            assert!(reuse.credit_bytes <= (config.disk_bytes / 2) as u64);
+            assert!(
+                reuse.credit_bytes + 2 * reuse.selected_aligned_bytes
+                    <= snapshot.source_fills.bytes
+            );
             assert_eq!(reuse.copy_read_request_bytes, (ENTRY + BLOCK) as u64);
             assert_eq!(
                 snapshot.disk_hit_aligned_bytes,

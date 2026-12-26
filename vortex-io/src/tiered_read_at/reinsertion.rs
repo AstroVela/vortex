@@ -19,6 +19,7 @@ use foyer::Code;
 use foyer::Event;
 use foyer::EventListener;
 use foyer::HybridCacheProperties;
+use foyer::Source;
 use foyer_storage::Statistics;
 use foyer_storage::StorageFilter;
 use foyer_storage::StorageFilterCondition;
@@ -61,7 +62,7 @@ pub enum ReinsertionPolicy {
     Deferred,
 }
 
-/// Cumulative decisions of the optional disk reinsertion filter.
+/// Current credit and cumulative decisions of the optional reinsertion filter.
 ///
 /// Selection precedes Foyer's read and write. Stale entries, failed reads and
 /// full buffers can prevent publication. Use the device counters to measure I/O.
@@ -69,6 +70,9 @@ pub enum ReinsertionPolicy {
 pub struct ReinsertionStats {
     /// Fixed footprint of the hash history, separate from payload capacity.
     pub history_bytes: usize,
+    /// Unspent source-fill bytes at the same instant as the selection counts.
+    /// Two credit bytes pay for one page-aligned copy byte.
+    pub credit_bytes: u64,
     /// Entries considered by the reclaimer, including obsolete versions.
     pub examined: u64,
     /// Recently reused entries declined for lack of write credit.
@@ -221,7 +225,7 @@ impl State {
         &mut self.sets[index]
     }
 
-    fn hit(&mut self, hash: u64, key: Key, bytes: usize) {
+    fn hit(&mut self, hash: u64, key: Key, bytes: usize, source: Source) {
         let now = self.advance(bytes);
         let ram = self.ram;
         let set = self.set(hash);
@@ -240,7 +244,12 @@ impl State {
                 }
                 let distance = now - slot.hit;
                 if slot.reuse >= DEFERRED {
-                    slot.reuse |= REFRESHED;
+                    // Foyer can promote a disk read before the caller checks
+                    // its bytes. A promotion in flight when deferral starts
+                    // is not a second access to the resident copy.
+                    if source == Source::Memory {
+                        slot.reuse |= REFRESHED;
+                    }
                 } else if distance > ram.saturating_mul(8) {
                     slot.reuse = 0;
                 } else if distance >= ram {
@@ -468,12 +477,6 @@ impl RecentReuse {
         })
     }
 
-    pub(super) fn disk_hit(&self, key: &[u8], generation: u64) {
-        if let Ok(key) = key.try_into() {
-            self.0.state.lock().disk_hit(key, generation);
-        }
-    }
-
     pub(super) fn attach(&self, blocks: &Arc<BlockCache>) {
         self.0.state.lock().blocks = Arc::downgrade(blocks);
     }
@@ -483,9 +486,22 @@ impl RecentReuse {
         StorageFilter::new().with_condition(ReclaimFilter(Arc::downgrade(&self.0)))
     }
 
-    pub(super) fn hit(&self, hash: u64, key: &[u8], bytes: usize) {
+    pub(super) fn hit(
+        &self,
+        hash: u64,
+        key: &[u8],
+        bytes: usize,
+        source: Source,
+        generation: Option<u64>,
+    ) {
         if let Ok(key) = key.try_into() {
-            self.0.state.lock().hit(hash, key, bytes);
+            let mut state = self.0.state.lock();
+            if source == Source::Disk
+                && let Some(generation) = generation
+            {
+                state.disk_hit(&key, generation);
+            }
+            state.hit(hash, key, bytes, source);
         }
     }
 
@@ -510,7 +526,9 @@ impl RecentReuse {
     }
 
     pub(super) fn stats(&self) -> Option<ReinsertionStats> {
-        let mut stats = self.0.state.lock().stats?;
+        let state = self.0.state.lock();
+        let mut stats = state.stats?;
+        stats.credit_bytes = state.credit;
         stats.copy_read_request_bytes = self.0.copy_reads.as_ref()?.load(Ordering::Relaxed);
         Some(stats)
     }
