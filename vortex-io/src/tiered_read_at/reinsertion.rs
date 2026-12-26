@@ -9,8 +9,6 @@ use std::hash::BuildHasherDefault;
 use std::hash::DefaultHasher;
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use foyer::Cache;
@@ -35,6 +33,7 @@ use super::BlockCache;
 use super::DISK_REGION_BYTES;
 use super::TieredReadOptions;
 use super::evictions::COPY_READS;
+use super::evictions::CopyReads;
 
 // Foyer 0.22 block storage aligns each serialized entry to a 4 KiB page.
 const PAGE: usize = 4096;
@@ -93,7 +92,9 @@ pub struct ReinsertionStats {
     pub eviction_aligned_bytes: u64,
     /// Page-rounded entry bytes submitted to Foyer, excluding index pages.
     pub enqueued_aligned_bytes: u64,
-    /// Completed device read request sizes during copy loads, including errors.
+    /// Completed device reads during copy loads, including errors.
+    pub copy_read_requests: u64,
+    /// Sum of those device read request sizes.
     pub copy_read_request_bytes: u64,
     /// Distinct submissions followed by a verified foreground disk hit in
     /// this open cache. Count at most once until the next rewrite or refill.
@@ -323,7 +324,14 @@ impl State {
         Some((key, hit))
     }
 
-    fn evict(&mut self, hash: u64, key: &Key, reason: Event, actual: usize) -> Option<u64> {
+    fn evict(
+        &mut self,
+        hash: u64,
+        key: &Key,
+        reason: Event,
+        actual: usize,
+        resident: impl FnOnce() -> bool,
+    ) -> Option<u64> {
         if self.closing {
             return None;
         }
@@ -337,7 +345,9 @@ impl State {
         let size = usize::try_from(pending & !(DEFERRED | REFRESHED)).ok()?;
         // A hit while resident refreshes the window. Removal, replacement
         // and shutdown revoke the decision without consuming write credit.
-        if reason != Event::Evict || size != actual || now - slot.hit > window {
+        // A promotion or refill can overtake this callback. Retire the
+        // marker but never spend credit on a second resident copy.
+        if reason != Event::Evict || size != actual || now - slot.hit > window || resident() {
             return None;
         }
         self.charge(size, pending & REFRESHED != 0)
@@ -380,7 +390,7 @@ impl State {
 
 // The filter is owned by Foyer, so its reference back to the cache must be weak.
 struct Rewriter {
-    copy_reads: Option<Arc<AtomicU64>>,
+    copy_reads: Option<Arc<Mutex<CopyReads>>>,
     state: Mutex<State>,
     pending: Arc<Semaphore>,
     pieces: Cache<Vec<u8>, Bytes, BuildHasherDefault<DefaultHasher>, HybridCacheProperties>,
@@ -529,7 +539,9 @@ impl RecentReuse {
         let state = self.0.state.lock();
         let mut stats = state.stats?;
         stats.credit_bytes = state.credit;
-        stats.copy_read_request_bytes = self.0.copy_reads.as_ref()?.load(Ordering::Relaxed);
+        let reads = self.0.copy_reads.as_ref()?.lock();
+        stats.copy_read_requests = reads.requests;
+        stats.copy_read_request_bytes = reads.bytes;
         Some(stats)
     }
 
@@ -549,7 +561,7 @@ impl RecentReuse {
             let _permit = permit;
             let load = blocks.storage().load(key.as_slice());
             let result = match &writer.copy_reads {
-                Some(bytes) => COPY_READS.scope(Arc::clone(bytes), load).await,
+                Some(reads) => COPY_READS.scope(Arc::clone(reads), load).await,
                 None => load.await,
             };
             let Ok(loaded) = result else {
@@ -602,13 +614,11 @@ impl EventListener for OnLeave {
             return;
         };
         let hash = blocks.memory().hash(key.as_slice());
-        let Some(aligned) = state.evict(hash, &key, reason, size) else {
+        let Some(aligned) = state.evict(hash, &key, reason, size, || {
+            blocks.memory().contains(key.as_slice())
+        }) else {
             return;
         };
-        // A newer promotion or refill can overtake an eviction callback.
-        if blocks.memory().contains(key.as_slice()) {
-            return;
-        }
         let entry = writer.pieces.insert(key.to_vec(), value.clone());
         blocks.storage().enqueue(entry.piece(), false);
         state.submitted(key, aligned, true);

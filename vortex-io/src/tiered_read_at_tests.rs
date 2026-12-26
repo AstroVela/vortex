@@ -640,6 +640,7 @@ async fn reclamation_preserves_only_the_reused_entry_across_restart() -> VortexR
                     <= snapshot.source_fills.bytes
             );
             assert_eq!(reuse.copy_read_request_bytes, (ENTRY + BLOCK) as u64);
+            assert_eq!(reuse.copy_read_requests, 1);
             assert_eq!(
                 snapshot.disk_hit_aligned_bytes,
                 snapshot.disk_hits.entries * (ENTRY + BLOCK) as u64
@@ -760,6 +761,7 @@ async fn deferred_reclaim_writes_only_on_eviction_without_rereading_the_device()
             .ok_or_else(|| vortex_err!("Missing close counters"))?;
         assert_eq!(end.tracking_gaps, 0);
         assert_eq!(end.copy_read_request_bytes, 0);
+        assert_eq!(end.copy_read_requests, 0);
         assert_eq!(end.selected, u64::from(evict));
         assert_eq!(end.enqueue_attempts, u64::from(evict));
         assert_eq!(end.disk_rehits, u64::from(evict));

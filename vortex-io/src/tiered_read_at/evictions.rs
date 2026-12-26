@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use mixtrics::metrics::BoxedCounter;
@@ -18,12 +17,19 @@ use mixtrics::metrics::CounterOps;
 use mixtrics::metrics::CounterVecOps;
 use mixtrics::metrics::RegistryOps;
 use mixtrics::registry::noop::NoopMetricsRegistry;
+use parking_lot::Mutex;
 
 use super::Counters;
 
+#[derive(Default)]
+pub(super) struct CopyReads {
+    pub(super) requests: u64,
+    pub(super) bytes: u64,
+}
+
 tokio::task_local! {
     /// Set only while polling a diagnostic rewriter's storage load.
-    pub(super) static COPY_READS: Arc<AtomicU64>;
+    pub(super) static COPY_READS: Arc<Mutex<CopyReads>>;
 }
 
 #[derive(Debug)]
@@ -31,7 +37,13 @@ struct ReadBytes;
 
 impl CounterOps for ReadBytes {
     fn increase(&self, val: u64) {
-        let _ = COPY_READS.try_with(|bytes| bytes.fetch_add(val, Ordering::Relaxed));
+        let _ = COPY_READS.try_with(|counter| {
+            // Foyer invokes this once per completed read. Expose the
+            // count and size together even if a snapshot races completion.
+            let mut reads = counter.lock();
+            reads.requests = reads.requests.saturating_add(1);
+            reads.bytes = reads.bytes.saturating_add(val);
+        });
     }
 }
 

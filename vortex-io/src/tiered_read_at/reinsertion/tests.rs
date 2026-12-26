@@ -61,17 +61,20 @@ fn only_hits_after_deferral_can_spend_reserved_credit() {
     assert!(h.select(7, PAGE, |_| false).is_none());
     h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| true).is_none());
-    assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
+    assert!(h.evict(7, &key, Event::Evict, PAGE, || false).is_none());
     assert_eq!(h.credit, 2 * PAGE as u64);
     h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| true).is_none());
     h.hit(7, key, PAGE, Source::Memory);
-    assert_eq!(h.evict(7, &key, Event::Evict, PAGE), Some(PAGE as u64));
+    assert_eq!(
+        h.evict(7, &key, Event::Evict, PAGE, || false),
+        Some(PAGE as u64)
+    );
     assert_eq!(h.credit, 0);
     h.hit(7, key, RAM, Source::Memory);
     assert!(h.select(7, PAGE, |_| true).is_none());
     h.hit(7, key, PAGE, Source::Memory);
-    assert!(h.evict(7, &key, Event::Evict, PAGE).is_none());
+    assert!(h.evict(7, &key, Event::Evict, PAGE, || false).is_none());
     let stats = h.stats.unwrap_or_default();
     assert_eq!(stats.selected, 2);
     assert_eq!(stats.reserved_skips, 2);
@@ -100,14 +103,14 @@ fn deferred_copies_charge_only_fresh_evictions_once() {
         assert!(h.select(7, 1, |_| false).is_none());
         h.advance(age);
         assert!(
-            h.evict(7, &[8; BLOCK_KEY_BYTES], Event::Evict, PAGE + 1)
+            h.evict(7, &[8; BLOCK_KEY_BYTES], Event::Evict, PAGE + 1, || false)
                 .is_none()
         );
         assert_eq!(
-            h.evict(7, &key, reason, PAGE + 1),
+            h.evict(7, &key, reason, PAGE + 1, || false),
             keep.then_some((2 * PAGE) as u64)
         );
-        assert!(h.evict(7, &key, Event::Evict, PAGE + 1).is_none());
+        assert!(h.evict(7, &key, Event::Evict, PAGE + 1, || false).is_none());
         let stats = h.stats.unwrap_or_default();
         assert_eq!(stats.deferred, 1);
         assert_eq!(stats.selected, u64::from(keep));
@@ -134,7 +137,7 @@ fn a_racing_disk_promotion_does_not_qualify_for_reserved_credit() {
             h.hit(4, key, PAGE, Source::Memory);
         }
         assert_eq!(
-            h.evict(4, &key, Event::Evict, PAGE),
+            h.evict(4, &key, Event::Evict, PAGE, || false),
             memory_hit.then_some(PAGE as u64)
         );
         assert_eq!(
@@ -142,6 +145,27 @@ fn a_racing_disk_promotion_does_not_qualify_for_reserved_credit() {
             u64::from(!memory_hit)
         );
     }
+}
+
+#[test]
+fn a_newer_resident_copy_revokes_the_marker_before_charging() {
+    let key = [7; BLOCK_KEY_BYTES];
+    let mut h = state();
+    h.policy = ReinsertionPolicy::Deferred;
+    h.fill(2, 8 * RAM);
+    h.hit(7, key, RAM, Source::Memory);
+    h.hit(7, key, RAM, Source::Memory);
+    assert!(h.select(7, PAGE, |_| true).is_none());
+    h.hit(7, key, PAGE, Source::Memory);
+    let credit = h.credit;
+    assert!(h.evict(7, &key, Event::Evict, PAGE, || true).is_none());
+    assert_eq!(h.credit, credit);
+    assert!(h.evict(7, &key, Event::Evict, PAGE, || false).is_none());
+    let stats = h.stats.unwrap_or_default();
+    assert_eq!(stats.deferred, 1);
+    assert_eq!(stats.selected, 0);
+    assert_eq!(stats.selected_aligned_bytes, 0);
+    assert_eq!(stats.over_budget, 0);
 }
 
 #[test]
@@ -166,7 +190,7 @@ fn deferred_copies_expire_on_refill_shutdown_or_clock_reset() {
             _ => {}
         }
         assert_eq!(
-            h.evict(7, &key, Event::Evict, PAGE),
+            h.evict(7, &key, Event::Evict, PAGE, || false),
             (action == 3).then_some(PAGE as u64)
         );
         assert_eq!(h.stats.unwrap_or_default().over_budget, 0);
